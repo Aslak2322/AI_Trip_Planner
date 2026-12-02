@@ -4,28 +4,60 @@ from openai import OpenAI
 from dotenv import load_dotenv
 import requests
 import time
-
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+import re
+import json
+import pydeck as pdk
+import pandas as pd
+import math
+from datetime import datetime, timezone
+import hashlib
+import openai
+import uuid
+ 
+DAY_COLORS = [
+    [230, 80, 60], [70, 110, 200], [60, 170, 90], [200, 140, 60],
+    [160, 80, 190], [40, 170, 180], [220, 90, 150],
+]
+ 
 load_dotenv()
 api_key = os.environ.get("OPENAI_API_KEY")
-client = OpenAI(api_key=api_key)
 
+client = OpenAI(api_key=api_key, timeout=60, max_retries=3)
+if not api_key:
+    st.error("OPENAI_API_KEY is missing. Set it in .env (local) or under Secrets (Streamlit Cloud).")
+    st.stop()
+ 
 DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
 os.makedirs(DATA_DIR, exist_ok=True)
-
+ 
 FEEDBACK_FILE = os.path.join(DATA_DIR, "feedback.jsonl")
-STATE_FILE = os.path.join(DATA_DIR, "app_state.json")
-
-user_agent = "trip-planner-capstone/1.0 (aslak.bennedsen@gmail.com)"
+ 
+# Set USER_AGENT in your .env, e.g. USER_AGENT="trip-planner-capstone/1.0 (your contact)"
+user_agent = os.environ.get("USER_AGENT", "trip-planner-capstone/1.0")
 headers = {"User-Agent": user_agent}
-
+ 
 NOVATIM_URL = "https://nominatim.openstreetmap.org/search"
-OVERPASS_URL = "https://overpass-api.de/api/interpreter"
+OVERPASS_URLS = [
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+]
+VIKIVOYAGE_URL="https://en.wikivoyage.org/w/api.php"
 
-
-@st.cache_data
+def wait_time(response, attempt):
+    """Use the server's Retry-After if it sends one, otherwise 1, 2, 4, 8 s."""
+    retry_after = response.headers.get("Retry-After") if response is not None else None
+    if retry_after and retry_after.isdigit():
+        return min(int(retry_after), 30)
+    return 2 ** attempt
+ 
+@st.cache_data(show_spinner=False)
 def geocoder(city):
     for attempt in range(4):
         try:
+            r = None
             r = requests.get(
                 NOVATIM_URL,
                 params={"q": city, "format": "json", "limit": 1},
@@ -37,13 +69,15 @@ def geocoder(city):
                 if not results:
                     return None                       # nothing found
                 top = results[0]
-            
+ 
                 return float(top["lat"]), float(top["lon"]), top["display_name"]
-        except requests.RequestException:
+            elif r.status_code not in (429, 500, 502, 503, 504):
+                break 
+        except (requests.RequestException, KeyError, ValueError, TypeError):
             pass
-        time.sleep(2 ** attempt)
-    return None
-
+        time.sleep(wait_time(r, attempt))
+    raise RuntimeError(f"Geocoding failed for {city}")
+ 
 CATEGORIES = {
     "Restaurants": ("amenity", "restaurant"),
     "Cafés":       ("amenity", "cafe"),
@@ -51,8 +85,15 @@ CATEGORIES = {
     "Parks":       ("leisure", "park"),
     "Attractions": ("tourism", "attraction"),
 }
-
-@st.cache_data
+ 
+INTERESTS = {
+    "food":     ["Restaurants", "Cafés"],
+    "history":  ["Museums"],
+    "culture":  ["Attractions"],
+    "outdoors": ["Parks"],
+}
+ 
+@st.cache_data(ttl=86400, show_spinner=False)
 def find_pois(lat, lon, category, radius=1000, limit=20):
     key, value = CATEGORIES[category]
     query = f"""
@@ -61,9 +102,10 @@ def find_pois(lat, lon, category, radius=1000, limit=20):
     out center {limit};
     """
     for attempt in range(4):
+        r = None
         try:
             r = requests.post(
-                OVERPASS_URL,
+                OVERPASS_URLS[attempt % len(OVERPASS_URLS)],
                 data={"data": query},
                 headers=headers,
                 timeout=25
@@ -71,31 +113,920 @@ def find_pois(lat, lon, category, radius=1000, limit=20):
             if r.status_code == 200:
                 results = r.json()
                 elements = results.get("elements", [])
+                if not elements and "remark" in results:
+                    raise ValueError(f"Overpass remark: {results['remark']}")
                 list_of_elements = []
-
+ 
                 for element in elements:
                     tags = element.get("tags", {})
-                    list_of_elements.append({"poi_id":f"{element['type']}/{element['id']}", "name": tags.get("name"), 
-                                             "category": category, "lat": element.get("lat") or element.get("center", {}).get("lat"), "lon": element.get("lon") or element.get("center", {}).get("lon"), 
+                    list_of_elements.append({"poi_id":f"{element['type']}/{element['id']}", "name": tags.get("name"),
+                                             "category": category, "lat": element.get("lat") or element.get("center", {}).get("lat"), "lon": element.get("lon") or element.get("center", {}).get("lon"),
                                              "url": tags.get("website") or "No website found"})
                 return list_of_elements
-            print("Overpass status:", r.status_code, r.text[:300]) 
-        except requests.RequestException as e:
-            print("Overpass error:", e)  
-        time.sleep(2 ** attempt)
+            elif r.status_code not in (429, 500, 502, 503, 504):
+                break
+            print("Overpass status:", r.status_code, r.text[:300])
+        except (requests.RequestException, KeyError, ValueError, TypeError) as e:
+            print("Overpass error:", e)
+        time.sleep(wait_time(r, attempt))
+    raise RuntimeError(f"Overpass failed for {category}")
+ 
+def search_pois(city, interests, radius=1000, limit=20):
+    radius = max(300, min(int(radius), 5000))
+    try:
+        location = geocoder(city)
+    except RuntimeError as e:
+        return {"error": str(e)}
+    if location is None:
+        return {"error": f"Could not find {city}. Try adding the country, e.g. 'Paris, France'."}
+    lat, lon, name = location
+    pois = []
+    wide_radius = min(radius * 3, 5000)
+    for search_radius in (radius, wide_radius):
+        for interest in interests:
+            for category in INTERESTS.get(interest, []):
+                try:
+                    pois.extend(find_pois(lat, lon, category, radius=search_radius, limit=limit))
+                except RuntimeError as e:
+                    print(e)
+        if pois:
+            break
+    if not pois:
+        return {"error": f"No {', '.join(interests)} places found near {name}, even within "
+                         f"{wide_radius} m. Try other interests or a larger nearby city."}
+    boosts = compute_boosts(city_key(name))
+    for p in pois:
+        p["feedback_boost"] = round(boosts.get(p["poi_id"], 0.0), 2)
+    pois.sort(key=lambda p: p["feedback_boost"], reverse=True)
+    return {"location": name, "pois": pois}
+ 
+ 
+def clean_text(text):
+    text = re.sub(r"=+\s*(.+?)\s*=+", r"\1", text)   # "== See ==" → "See"
+    text = re.sub(r"\n{2,}", "\n", text)             # several blank lines → one
+    text = re.sub(r"[ \t]+", " ", text)              # several spaces → one
+    return text.strip()
+ 
+def fetch_vikivoyage(destination):
+    for attempt in range(4):
+        r = None
+        try:
+            r = requests.get(
+                VIKIVOYAGE_URL,
+                params={
+                    "action":"query",
+                    "prop":"extracts",
+                    "explaintext": 1,
+                    "redirects": 1,
+                    "titles": destination,
+                    "format": "json"
+                },
+                headers=headers,
+                timeout=15
+            )
+            if r.status_code == 200:
+                print("Vikivoyage fetched successfully")
+                data = r.json()
+                page = next(iter(data["query"]["pages"].values()))
+                if "missing" in page:
+                    return None
+                title = page["title"]
+                text = clean_text(page["extract"])
+                return title, text
+            elif r.status_code not in (429, 500, 502, 503, 504):
+                break
+        except (requests.RequestException, KeyError, ValueError, TypeError, StopIteration) as e:
+            print("Wikivoyage error:", e)
+        time.sleep(wait_time(r, attempt))
+    raise RuntimeError(f"Wikivoyage unreachable for {destination}")
+ 
+ 
+@st.cache_data(show_spinner="Loading travel guide...")
+def build_index(destination):
+    data = fetch_vikivoyage(destination)
+    if not data:
+        return None
+    title, text = data
+    chunks = [text[i:i + 1000] for i in range(0, len(text), 1000)]
+    vectorizer = TfidfVectorizer(stop_words="english")
+    doc_vectors = vectorizer.fit_transform(chunks)
+    return vectorizer, doc_vectors, chunks, title
+ 
+def search_chunks(destination, query, k=3):
+    try:
+        index = build_index(destination)
+    except RuntimeError as e:
+        print(e)
+        return []
+    if index is None:
+        return []
+    vectorizer, doc_vectors, chunks, title = index
+    query_vec = vectorizer.transform([query])
+    scores = cosine_similarity(query_vec, doc_vectors)[0]
+    top_idx = scores.argsort()[::-1][:k]
+    results = []
+    for i in top_idx:
+        if scores[i] > 0:
+            results.append(
+                {
+                    "title": title,
+                    "chunk_id": f"{title}_{i}",
+                    "source": f"https://en.wikivoyage.org/wiki/{title.replace(' ', '_')}",
+                    "text": chunks[i],
+                    "score": round(float(scores[i]), 3),
+                })
+ 
+    return results
+ 
+tool_schemas = [
+    {
+        "type": "function",
+        "name": "search_pois",
+        "description": "Find points of interest in a city based on the user's interests.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "city": {
+                    "type": "string",
+                    "description": "The name of the city, that the user wants to be shown points of interests in, e.g. 'Copenhagen'",
+                },
+                "interests": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["food", "history", "culture", "outdoors"]},
+                    "description": "What the user is interested in, and wants to be shown points of interests for.",
+                },
+                "radius": {
+                    "type": "integer",
+                    "description": "Search radius in metres",
+                },
+            },
+            "required": ["city", "interests", "radius"],
+            "additionalProperties": False,
+        },
+        "strict": True
+    },
+    {
+        "type": "function",
+        "name": "retrieve_guides",
+        "description": "Retrieve guides for a city, that is specified by the user.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "destination": {
+                    "type": "string",
+                    "description": "The name of the city, that the user wants a guide for, e.g. 'Copenhagen'",
+                },
+                "query": {
+                    "type":"string",
+                    "description": "A query that specifies, the guides the user is looking for."
+                }
+            },
+            "required": ["destination", "query"],
+            "additionalProperties": False
+        },
+        "strict": True
+    }
+]
+ 
+tool_funcs = {
+    "search_pois": search_pois,
+    "retrieve_guides": search_chunks
+}
+ 
+FORMAT_INSTRUCTIONS = """
+ONLY return valid JSON in the following shape:
+{
+    "title": "string",
+    "days": [
+    {
+        "day": 1,
+        "theme": "string",
+        "blocks": [
+            {"time": "Morning", "poi_id": "node/123", "activity": "string", "place": "string", "explanation": "why this place fits the traveller","notes": "string",
+            "sources": ["chunk_id of any guide text used"]}
+        ]
+    }
+    ]
+}
+"""
+ 
+def render_itinerary(answer: str, pois: dict, chunks: list, city: str = ""):
+    try:
+        plan = json.loads(answer)
+    except (json.JSONDecodeError, TypeError):
+        st.error("This itinerary couldn't be read: the planner didn't return valid JSON. "
+                 "Generate it again, or try a shorter request.")
+        with st.expander("Show the raw output"):
+            st.code(str(answer))
+        return
+ 
+    st.header(plan.get("title", "Your itinerary"))
+    days = plan.get("days", [])
+    if not days:
+        st.info("No days in the itinerary")
+        return
+    tabs = st.tabs([f"Day {d.get('day', i + 1)}" for i, d in enumerate(days)])
+    chunk_by_id = {c["chunk_id"]: c for c in chunks}
+    itin_id = hashlib.md5(answer.encode()).hexdigest()[:10]   # add `import hashlib` at the top
+    for tab, day in zip(tabs, days):
+        with tab:
+            if day.get("theme"):
+                st.subheader(day["theme"])
+            for i, block in enumerate(day.get("blocks", [])):
+                with st.container(border=True):
+                    poi = pois.get(block.get("poi_id"))
+                    col_time, col_body = st.columns([1, 4])
+                    if block.get('time'):
+                        col_time.markdown(f"**{block.get('time', '')}**")
+                    col_body.markdown(f"**{block.get('activity', '')}**")
+                    if poi:
+                        col_body.caption(f"📍 {poi['name']} · {poi['category']}")
+                        if city:
+                            wkey = f"fb_{itin_id}_{day['day']}_{i}"
+                            with col_body:
+                                st.feedback("thumbs", key=wkey,
+                                            on_change=on_poi_feedback, args=(wkey, poi, city))
+                    else:
+                        col_body.caption("Unverified place")
+                    if block.get('explanation'):
+                        col_body.write(f"**Why** {block['explanation']}")
+                    if block.get("notes"):
+                        col_body.write(block["notes"])
+                    cited = [chunk_by_id[s] for s in block.get("sources", []) if s in chunk_by_id]
+                    if cited:
+                        links = ", ".join(f"[{c['title']}]({c['source']})" for c in cited)
+                        col_body.caption(f"Source: {links}")
+    if chunks:
+        with st.expander("Sources"):
+            seen = set()
+            for c in chunks:
+                if c['chunk_id'] in seen:
+                    continue
+                seen.add(c['chunk_id'])
+                st.markdown(f"- [{c['title']}]({c['source']}) · chunk `{c['chunk_id']}` (score {c['score']})")
+    else:
+        st.caption("No guide sources were used for this itinerary")
+ 
+
+def check_plan(text):
+    plan = json.loads(text)
+    if not isinstance(plan, dict):
+        raise ValueError("The top level is not a JSON object")
+    days = plan.get("days")
+    if not isinstance(days, list) or not days:
+        raise ValueError("'days' is missing or empty")
+    for i, day in enumerate(days, start=1):
+        if not isinstance(day, dict) or not isinstance(day.get("blocks"), list):
+            raise ValueError(f"day {i} has no 'blocks' list")
+        day["day"] = i
+    return json.dumps(plan, ensure_ascii=False)
+
+ 
+ 
+def run_agent(user_message, max_steps=5, on_progress=None, time_budget=120, model="gpt-5.4-nano", fast=False):
+    def report(msg):
+        if on_progress:
+            on_progress(msg)
+
+    deadline = time.time() + time_budget
+    repaired = False
+    state = {"pois": {}, "chunks": [], "city": None, "trace": []}
+    tools = tool_schemas
+    max_tool_calls=6
+    system_extra = ""
+    if fast:
+        tools = [t for t in tool_schemas if t["name"] == "search_pois"]
+        max_steps = min(max_steps, 3)
+        max_tool_calls = 1
+        system_extra = "FAST MODE: call search_pois once with all interests, then write the itinerary immediately."
+    tool_calls_done = 0
+
+ 
+    input_list = [
+        {"role": "system", "content": """You are a trip planner. Use the tools to find real places, then write an itinerary.
+        Only include places returned by search_pois, and put each place's poi_id in the "poi_id" field. When you use information from retrieve_guides,
+        list the chunk_id values in 'sources'. Each POI has a feedback_boost from past travellers. Prefer places with a higher boost,
+        and avoid places with a negative boost unless they fit the request especially well.
+        """ + system_extra},
+        {"role": "user", "content": user_message + FORMAT_INSTRUCTIONS},
+    ]
+ 
+    for step in range(max_steps):
+        if time.time() > deadline:
+            state["error"] = "Planning took too long. Try again, or ask for fewer days."
+            return None, state
+        report(f"Step {step + 1}: thinking...")
+        t0 = time.time()
+        try:
+            response = client.responses.create(
+                model=model,
+                input=input_list,
+                tools=tools,
+                text={"format": {"type": "json_object"}},
+            )
+        except openai.APITimeoutError:
+            state["error"] = "OpenAI didn't respond in time. Try again in a moment."
+            return None, state
+        except openai.RateLimitError:
+            state["error"] = "OpenAI's rate limit was hit. Wait a minute and try again."
+            return None, state
+        except openai.APIConnectionError:
+            state["error"] = "Couldn't reach OpenAI. Check your internet connection."
+            return None, state
+        except openai.APIStatusError as e:
+            state["error"] = f"OpenAI returned an error ({e.status_code}). Check your API key and model name."
+            return None, state
+        usage = getattr(response, "usage", None)
+        state["trace"].append({
+            "step": step, "tool": "model", "args": None, "result": f"{getattr(usage, 'input_tokens', 0)} in / {getattr(usage, 'output_tokens', 0)} out tokens",
+            "seconds": round(time.time() - t0, 2),
+        })
+        
+        input_list += response.output
+        calls = [item for item in response.output if item.type == "function_call"]
+        if not calls:
+            try:
+                return check_plan(response.output_text), state
+            except ValueError as e:
+                if repaired:
+                    state["error"] = f"The planner returned an invalid itinerary twice ({e}). Try again."
+                    return None, state
+                repaired = True
+                report(f"Invalid itinerary ({e}), asking the model to fix it...")
+                input_list.append({"role": "user", "content":
+                    f"Your answer was not a valid itinerary: {e}. Return ONLY the corrected JSON in the required shape."})
+                continue
+ 
+        for call in calls:
+            tool_calls_done += 1
+            if tool_calls_done > max_tool_calls:
+                result = {"error": "Tool limit reached. Write the itinerary now with the places you have."}
+                input_list.append({"type": "function_call_output", "call_id": call.call_id, "output": json.dumps(result)})
+                continue
+
+            report(f"Calling **{call.name}** with {call.arguments}")
+            start = time.time()
+            args = None
+            try:
+                args = json.loads(call.arguments)
+                func = tool_funcs.get(call.name)
+                if func is None:
+                    result = {"error": f"Unknown tool: {call.name}"}
+                else:
+                    result = func(**args)
+            except Exception as e:
+                result = {"error": f"{type(e).__name__}: {e}"}
+ 
+            if isinstance(result, dict) and "error" in result:
+                summary = f"error: {result['error']}"
+            elif call.name == "search_pois":
+                summary = f"{len(result['pois'])} POIs"
+                for poi in result["pois"]:
+                    state["pois"][poi["poi_id"]] = poi
+                state["city"] = result["location"]
+            elif call.name == "retrieve_guides":
+                summary = f"{len(result)} chunks"
+                state["chunks"].extend(result)
+            else:
+                summary = ""
+ 
+            state["trace"].append({
+                "step": step,
+                "tool": call.name,
+                "args": args,
+                "result": summary,
+                "seconds": round(time.time() - start, 2),
+            })
+ 
+            input_list.append({
+                "type": "function_call_output",
+                "call_id": call.call_id,
+                "output": json.dumps(result, ensure_ascii=False),
+            })
+            report(f"→ {summary} ({round(time.time() - start, 2)} s)")
+    state["error"] = "The planner needed too many steps. Try a simpler request."
+    return None, state
+ 
+def validate_itinerary(answer, pois):
+    try:
+        plan = json.loads(answer)
+    except json.JSONDecodeError:
+        return [], []
+    ids = [b.get("poi_id") for d in plan.get("days", []) for b in d.get("blocks", [])]
+ 
+    valid   = [pid for pid in ids if pid in pois]
+    invalid = [pid for pid in ids if pid not in pois]
+ 
+    return valid, invalid
+ 
+ 
+# ---------- Persistence ----------
+ 
+PERSISTED_KEYS = ("answer", "state", "history", "last_change")
+ 
+def save_state():
+    """Write everything worth keeping from session_state to disk."""
+    data = {k: st.session_state[k] for k in PERSISTED_KEYS if k in st.session_state}
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+ 
+def load_state():
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+    if isinstance(data, dict) and isinstance(data.get("answer"), str) and isinstance(data.get("state"), dict):
+        return data
     return None
+ 
+ 
+# ---------- Map ----------
+ 
+def extract_stops(answer, pois):
+    try:
+        plan = json.loads(answer)
+    except json.JSONDecodeError:
+        return pd.DataFrame()
+    rows = []
+    for i, day in enumerate(plan.get("days", [])):
+        day_num = int(day.get("day", i + 1))
+        for order, block in enumerate(day.get("blocks", [])):
+            poi = pois.get(block.get("poi_id"))
+            if not poi or poi.get("lat") is None or poi.get("lon") is None:
+                continue
+            rows.append({
+                "day": day_num,
+                "order": order,
+                "time": block.get("time", ""),
+                "name": poi["name"],
+                "category": poi["category"],
+                "lat": poi["lat"],
+                "lon": poi["lon"],
+            })
+    return pd.DataFrame(rows)
+ 
+def compute_zoom(df):
+    if len(df) < 2:
+        return 15
+    lat_mid = math.radians(df["lat"].mean())
+    lon_span = df["lon"].max() - df["lon"].min()
+    lat_span = (df["lat"].max() - df["lat"].min()) / math.cos(lat_mid)
+    span = max(lon_span, lat_span, 1e-4)
+    return max(3, min(16, math.log2(470 / span)))
+ 
+def render_map(answer, pois):
+    df = extract_stops(answer, pois)
+    if df.empty:
+        st.info("No verified places with coordinates to show on the map")
+        return
+    st.subheader("Map")
+    col_day, col_style = st.columns([3, 1])
+    days_available = sorted(df["day"].unique())
+    choice = col_day.selectbox(
+        "Show",
+        ["All days"] + [f"Day {d}" for d in days_available],
+        key="map_day",
+    )
+    dark = col_style.toggle("Dark map", key="map_dark")
+    if choice != "All days":
+        df = df[df["day"] == int(choice.split()[1])]
+    df = df.copy()
+    df["color"] = df["day"].apply(lambda d: DAY_COLORS[(d - 1) % len(DAY_COLORS)])
+    paths = [
+        {
+            "day": int(d),
+            "path": g.sort_values("order")[["lon", "lat"]].values.tolist(),
+            "color": g["color"].iloc[0],
+        }
+        for d, g in df.groupby("day")
+        if len(g) > 1
+    ]
+    layers = [
+        pdk.Layer(
+            "PathLayer", data=paths,
+            get_path="path", get_color="color",
+            width_min_pixels=3, width_max_pixels=6, joint_rounded=True, cap_rounded=True, pickable=False,
+        ),
+        pdk.Layer(
+            "ScatterplotLayer", data=df,
+            get_position="[lon, lat]", get_fill_color="color",
+            get_radius=40, radius_min_pixels=6, radius_max_pixels=12,
+            stroked=True, get_line_color=[255, 255, 255], line_width_min_pixels=1,
+            pickable=True, auto_highlight=True, highlight_color=[255, 255, 255, 120],
+        ),
+    ]
+    st.pydeck_chart(pdk.Deck(
+        layers=layers,
+        initial_view_state=pdk.ViewState(
+            latitude=df["lat"].mean(),
+            longitude=df["lon"].mean(),
+            zoom=compute_zoom(df), min_zoom=3, max_zoom=18,
+        ),
+        views=[pdk.View(type="MapView", controller={"scrollZoom": {"smooth": True}, "inertia": True})],
+        map_provider="carto",
+        map_style="dark" if dark else "light",
+        tooltip={"text": "Day {day} · {time}\n{name}\n{category}"},
+    ), height=500)
+ 
+ 
+# ---------- Refinement ----------
+ 
+def days_by_number(plan):
+    """{1: day_dict, 2: day_dict, ...}"""
+    return {int(d.get("day", i + 1)): d for i, d in enumerate(plan.get("days", []))}
+ 
+def refine_itinerary(answer, state, request, single_day=None, on_progress=None, agent_settings=None):
+    """Returns (new_answer, new_state, note). new_answer is None if the refinement was rejected."""
+    before = json.loads(answer)
+ 
+    message = (
+        f"Original trip request: {state.get('user_message', 'unknown')}\n\n"
+        f"Current itinerary (JSON):\n{answer}\n\n"
+        f"Refinement request: {request}\n\n"
+        "Return the complete updated itinerary in the same JSON shape. "
+        "Keep the poi_id of every place you keep. If you need new places, call search_pois first "
+        "and only use poi_ids it returns."
+    )
+    if single_day is not None:
+        message += f" Only change day {single_day}. Copy every other day exactly as it is."
 
-@st.cache_data
-def rag_wikivoyage(destination):
-    
+    new_answer, new_state = run_agent(message, on_progress=on_progress, **(agent_settings or {}))
+    if new_answer is None:
+        return None, None, new_state["error"]
+    try:
+        after = json.loads(new_answer)
+    except json.JSONDecodeError:
+        return None, None, "The refined itinerary was not valid JSON, so nothing was changed."
+ 
+    note = ""
+    if single_day is not None:
+        # Verify the other days are unchanged; if the model touched them, restore them.
+        after_days = days_by_number(after)
+        if single_day not in after_days:
+            return None, None, f"The model didn't return day {single_day}, so nothing was changed."
+        days_out, restored = [], False
+        for n, day in days_by_number(before).items():
+            if n == single_day:
+                days_out.append(after_days[n])
+            else:
+                if after_days.get(n) != day:
+                    restored = True
+                days_out.append(day)
+        after = {**before, "days": days_out}
+        if restored:
+            note = "The model also changed other days; those were restored to the previous version."
+        new_answer = json.dumps(after, ensure_ascii=False)
+ 
+    # Old POIs + newly found ones, so places kept from before still validate.
+    pois = {**state["pois"], **new_state["pois"]}
+    _, old_invalid = validate_itinerary(answer, state["pois"])
+    _, invalid = validate_itinerary(new_answer, pois)
+    new_bad = [p for p in invalid if p not in old_invalid]
+    if new_bad:
+        return None, None, (
+            "Rejected: the refinement used places that search_pois never returned "
+            f"({', '.join(map(str, new_bad))}). Nothing was changed."
+        )
+ 
+    seen = {c["chunk_id"] for c in state["chunks"]}
+    merged_state = {
+        "pois": pois,
+        "chunks": state["chunks"] + [c for c in new_state["chunks"] if c["chunk_id"] not in seen],
+        "city": new_state["city"] or state.get("city"),
+        "trace": state.get("trace", []) + new_state["trace"],
+        "user_message": state.get("user_message"),
+    }
+    return new_answer, merged_state, note
+ 
+def show_comparison(before, after):
+    """Side-by-side list of places for every day that changed."""
+    try:
+        b = days_by_number(json.loads(before))
+        a = days_by_number(json.loads(after))
+    except json.JSONDecodeError:
+        return
+    changed = [n for n in sorted(set(b) | set(a)) if b.get(n) != a.get(n)]
+    if not changed:
+        st.caption("No differences.")
+        return
+    for n in changed:
+        st.markdown(f"**Day {n}**")
+        col_b, col_a = st.columns(2)
+        col_b.caption("Before")
+        col_a.caption("After")
+        for col, day in ((col_b, b.get(n)), (col_a, a.get(n))):
+            for blk in (day or {}).get("blocks", []):
+                col.write(f"{blk.get('time', '')}: {blk.get('place') or blk.get('activity', '')}")
+ 
+def render_refine_panel(answer, state, agent_settings):
+    st.divider()
+    st.subheader("Refine your itinerary")
+    try:
+        day_nums = list(days_by_number(json.loads(answer)))
+    except json.JSONDecodeError:
+        st.caption("Refinement needs a valid JSON itinerary.")
+        return
+ 
+    with st.form("refine_form", clear_on_submit=True):
+        request = st.text_input(
+            "What should change?",
+            placeholder="e.g. make it more outdoorsy, swap the museum on day 2 for a park",
+        )
+        scope = st.selectbox("Apply to", ["Whole trip"] + [f"Day {n}" for n in day_nums])
+        refine_clicked = st.form_submit_button("Refine itinerary")
 
+    if refine_clicked and not request.strip():
+        st.warning("Describe what you'd like to change.")
+    if len(request) > 300:
+        st.warning("Keep the request under 300 characters.")
+        refine_clicked = False
+ 
+    history = st.session_state.get("history", [])
+    if history and st.button(f"Undo last refinement ({len(history)} earlier version(s) saved)"):
+        previous = history.pop()
+        st.session_state["answer"] = previous["answer"]
+        st.session_state["state"] = previous["state"]
+        st.session_state["history"] = history
+        st.session_state.pop("last_change", None)
+        save_state()
+        st.rerun()
+ 
+    if refine_clicked and request.strip():
+        single_day = None if scope == "Whole trip" else int(scope.split()[1])
+        with st.status("Refining your trip...", expanded=True) as status:
+            new_answer, new_state, note = refine_itinerary(
+                answer, state, request, single_day, on_progress=status.write, agent_settings=agent_settings,
+            )
+            status.update(
+                label="Refinement rejected" if new_answer is None else "Trip refined",
+                state="error" if new_answer is None else "complete",
+                expanded=False,
+            )
+        if new_answer is None:
+            st.session_state["refine_error"] = note
+        else:
+            history.append({"answer": answer, "state": state})   # keep the old version
+            st.session_state["history"] = history
+            st.session_state["answer"] = new_answer
+            st.session_state["state"] = new_state
+            st.session_state["last_change"] = {
+                "request": request, "scope": scope,
+                "before": answer, "after": new_answer, "note": note,
+            }
+            st.toast("Itinerary updated", icon="✏️")
+            save_state()
+        st.rerun()
 
-    # POST it with headers=HEADERS and timeout=30, check status_code,
-    # then loop over "elements" and return a list of dicts with name, lat, lon, tags
+UPVOTE_BOOST = 0.25
+DOWNVOTE_PENALTY = -0.35
 
+def city_key(display_name):
+    return (display_name or "").split(",")[0].strip().lower()   # "københavn"
+
+def read_feedback():
+    events = []
+    try:
+        with open(FEEDBACK_FILE, encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    try:
+                        events.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        pass
+    except FileNotFoundError:
+        pass
+    return events
+
+def latest_votes(city):
+    latest = {}
+    for e in read_feedback():
+        if e.get("city") == city:
+            latest[e["widget"]] = e
+    return [e for e in latest.values() if e.get("vote") in (1, -1)]
+
+def compute_boosts(city):
+    boosts = {}
+    for e in latest_votes(city):
+        delta = UPVOTE_BOOST if e["vote"] == 1 else DOWNVOTE_PENALTY
+        boosts[e["poi_id"]] = boosts.get(e["poi_id"], 0.0) + delta
+    return boosts
+
+def on_poi_feedback(widget_key, poi, city):
+    value = st.session_state[widget_key]
+    vote = {1: 1, 0: -1}.get(value, 0)
+    entry = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "city": city,
+        "poi_id": poi["poi_id"],
+        "name": poi["name"],
+        "category": poi["category"],
+        "vote": vote,
+        "widget": widget_key,
+    }
+    with open(FEEDBACK_FILE, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+def render_feedback_stats(city):
+    votes = latest_votes(city)
+    if not votes:
+        return
+    df = pd.DataFrame(votes)
+    stats = (df.groupby("name")["vote"]
+               .agg(up=lambda v: (v == 1).sum(), down=lambda v: (v == -1).sum())
+               .reset_index())
+    stats["boost"] = stats["up"] * UPVOTE_BOOST + stats["down"] * DOWNVOTE_PENALTY
+    with st.expander(f"Traveller feedback for {city.title()}"):
+        st.dataframe(stats.sort_values("boost", ascending=False), hide_index=True)
+
+def render_trace(state):
+    trace = state.get("trace", [])
+    if not trace:
+        return
+    df = pd.DataFrame(trace)
+    df["args"] = df["args"].apply(lambda a: json.dumps(a, ensure_ascii=False) if a else "")
+    total = df["seconds"].sum()
+    with st.expander(f"🔍 Execution trace · {len(df)} steps · {total:.1f} s"):
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Model calls", int((df["tool"] == "model").sum()))
+        c2.metric("Tool calls", int((df["tool"] != "model").sum()))
+        c3.metric("Total time", f"{total:.1f} s")
+        st.caption("Time per step type")
+        st.bar_chart(df.groupby("tool")["seconds"].sum(), horizontal=True)
+        st.dataframe(df[["step", "tool", "args", "result", "seconds"]],
+                     hide_index=True, use_container_width=True)
+
+def validate_inputs(destination, interests, constraints):
+    errors = []
+    destination = destination.strip()
+    constraints = constraints.strip()
+    if not destination:
+        errors.append("Enter a destination.")
+    elif len(destination) > 100:
+        errors.append("The destination is too long (max 100 characters).")
+    elif not re.search(r"[^\W\d_]", destination):
+        errors.append("The destination must contain letters.")
+    if not interests:
+        errors.append("Pick at least one interest.")
+    if len(constraints) > 500:
+        errors.append("Keep constraints under 500 characters.")
+    if not errors:
+        try:
+            if geocoder(destination) is None:
+                errors.append(f"Couldn't find “{destination}”. Check the spelling or add the country, e.g. “Paris, France”.")
+        except RuntimeError:
+            errors.append("The map service isn't responding right now. Try again in a minute.")
+    return destination, constraints, errors
+ 
+# ---------- UI ----------
+
+def session_state_file():
+    sid = st.query_params.get("sid")
+    if not sid or not re.fullmatch(r"[0-9a-f]{32}", sid):
+        sid = uuid.uuid4().hex
+        st.query_params["sid"] = sid
+    return os.path.join(DATA_DIR, f"state_{sid}.json")
+STATE_FILE = session_state_file()
+
+MODELS = ["gpt-5.4-nano", "gpt-5.4-mini"]
+PACE_STOPS = {"Relaxed": "2", "Moderate": "3", "Packed": "4–5"}
 
 st.header("Trip Planner")
+st.caption("Plan a day-by-day trip with real places from OpenStreetMap and tips from Wikivoyage.")
+with st.expander("How it works"):
+    st.markdown("""
+1. **Describe your trip**: destination, length, pace and interests.
+2. **The agent searches** OpenStreetMap for real places and Wikivoyage for tips. You can follow every step.
+3. **Check the plan**: every place is verified against OpenStreetMap; unverified ones are marked.
+4. **Refine** the whole trip or a single day in plain language.
+5. **Rate places** 👍/👎: future trips to the same city favour places travellers liked.
+""")
+    
+with st.sidebar:
+    st.header("Settings")
+    model = st.selectbox("Model", MODELS, 
+        help="Smaller models are faster and cheaper; larger ones follow instructions better.")
+    fast_mode = st.toggle("⚡ Fast mode", 
+        help="One place search, no guide lookups, max 3 steps. Quicker, but less detailed.")
+    max_steps = st.slider("Max agent steps", 2, 10, 5, disabled=fast_mode, 
+        help="How many times the agent may think or call a tool before it must answer.")
+    time_budget = st.slider("Time limit (seconds)", 30, 300, 120, step=30, 
+        help="Planning stops with an error if it takes longer than this.")
+    show_trace = st.checkbox("Show execution trace", value=True)
+    st.divider()
+    if st.button("Clear saved trip", help="Removes the current itinerary and its history"):
+        for k in PERSISTED_KEYS:
+            st.session_state.pop(k, None)
+        if os.path.exists(STATE_FILE):
+            os.remove(STATE_FILE)
+        st.rerun()
 
-lat, lon, _ = geocoder("Copenhagen")
-print(geocoder("Copenhagen"))
-print(find_pois(lat, lon, "Museums")[:3])
+agent_settings = {
+    "model": model, "fast": fast_mode, "max_steps": max_steps, "time_budget": time_budget
+}
+
+with st.form("trip_form"):
+    destination = st.text_input("Destination", placeholder="e.g. Copenhagen", help="A city or town. Add the country if the name is ambiguous, e.g. 'Paris, Texas'.")
+    days = st.number_input("Trip length (days)", min_value=1, max_value=7, value=2, help="1-7 days.")
+    pace = st.selectbox("Pace", ["Relaxed", "Moderate", "Packed"], index=1, help="Relaxed ≈ 2 stops a day, Moderate ≈ 3, Packed ≈ 4–5.")
+    interests = st.multiselect(
+        "Interests",
+        options=list(INTERESTS.keys()),
+        default=["food"],
+        help="Decides which kinds of places are searched for."
+    )
+    constraints = st.text_area(
+        "Constraints",
+        placeholder="e.g. low budget, wheelchair accessible, travelling with kids, vegetarian",
+        help="Anything the plan must respect: budget, accessibility, diet, kids."
+    )
+    submitted = st.form_submit_button("Generate itinerary")
+ 
+if "answer" not in st.session_state:
+    saved = load_state()
+    if saved:
+        st.session_state.update(saved)
+ 
+errors = []
+if submitted:
+    with st.spinner("Checking destination..."):
+        destination, constraints, errors = validate_inputs(destination, interests, constraints)
+    for err in errors:
+        st.error(err)
+
+if submitted and not errors:
+    user_message = (
+        f"Plan a {days}-day trip to {destination}. "
+        f"Pace: {pace} (about {PACE_STOPS[pace]} stops per day). "
+        f"Interests: {', '.join(interests)}. "
+        f"Constraints: {constraints or 'none'}. "
+    )
+    with st.status("Planning your trip...", expanded=True) as status:
+        answer, state = run_agent(user_message, on_progress=status.write, **agent_settings)
+        if answer is None:
+            status.update(label="Planning failed", state="error", expanded=True)
+        else:
+            status.update(label="Trip planned", state="complete", expanded=False)
+    if answer is None:
+        st.error(state["error"])
+    else:
+        state["user_message"] = user_message
+        st.session_state["answer"] = answer
+        st.session_state["state"] = state
+        st.session_state["history"] = []
+        st.session_state.pop("last_change", None)
+        save_state()
+        st.toast("Trip planned", icon="✅")
+        if not state["pois"]:
+            st.warning("No verified places were found, so this itinerary can't be checked against the map. "
+                       "Try other interests or a larger nearby city.")
+ 
+if "answer" in st.session_state:
+    answer = st.session_state["answer"]
+    state = st.session_state["state"]
+ 
+    if "refine_error" in st.session_state:
+        st.error(st.session_state.pop("refine_error"))
+ 
+    last = st.session_state.get("last_change")
+    if last:
+        with st.expander(f"What changed: “{last['request']}” ({last['scope']})", expanded=True):
+            if last.get("note"):
+                st.info(last["note"])
+            show_comparison(last["before"], last["after"])
+ 
+    render_itinerary(answer, state['pois'], state["chunks"], city_key(state.get("city")))
+ 
+    valid, invalid = validate_itinerary(answer, state['pois'])
+    total = len(valid) + len(invalid)
+    if total:
+        st.caption(f"✅ {len(valid)} of {total} places verified against OpenStreetMap")
+ 
+    render_map(answer, state["pois"])
+
+    if show_trace:
+        render_trace(state)
+ 
+    try:
+        plan = json.loads(answer)
+        export = {
+            "itinerary": plan,
+            "pois": state["pois"],
+            "sources": state["chunks"],
+        }
+        city = (state.get("city") or "trip").split(",")[0]
+        st.download_button(
+            label="Download itinerary (JSON)",
+            data=json.dumps(export, ensure_ascii=False, indent=2),
+            file_name=f"itinerary_{city}.json".replace(" ", "_"),
+            mime="application/json"
+        )
+    except json.JSONDecodeError:
+        st.warning("Itinerary is not valid JSON, so it can't be exported")
+ 
+    render_refine_panel(answer, state, agent_settings)
+    render_feedback_stats(city_key(state.get("city")))
+ 
+
+
+
