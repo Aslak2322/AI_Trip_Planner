@@ -94,42 +94,53 @@ INTERESTS = {
 }
  
 @st.cache_data(ttl=86400, show_spinner=False)
-def find_pois(lat, lon, category, radius=1000, limit=20):
-    key, value = CATEGORIES[category]
-    query = f"""
-    [out:json][timeout:30];
-    nwr["{key}"="{value}"]["name"](around:{radius},{lat},{lon});
-    out center {limit};
-    """
-    for attempt in range(4):
+def find_pois(lat, lon, categories, radius=1000, limit=20):
+    """One Overpass request for all categories. `categories` must be a tuple."""
+    parts = []
+    for category in categories:
+        key, value = CATEGORIES[category]
+        parts.append(f'nwr["{key}"="{value}"]["name"](around:{radius},{lat},{lon});\nout center {limit};')
+    query = "[out:json][timeout:20];\n" + "\n".join(parts)
+
+    for attempt, url in enumerate(OVERPASS_URLS):
         r = None
         try:
             r = requests.post(
-                OVERPASS_URLS[attempt % len(OVERPASS_URLS)],
+                url,
                 data={"data": query},
                 headers=headers,
-                timeout=25
+                timeout=(5, 25)
             )
             if r.status_code == 200:
                 results = r.json()
                 elements = results.get("elements", [])
                 if not elements and "remark" in results:
                     raise ValueError(f"Overpass remark: {results['remark']}")
-                list_of_elements = []
+                pois = {}
  
                 for element in elements:
                     tags = element.get("tags", {})
-                    list_of_elements.append({"poi_id":f"{element['type']}/{element['id']}", "name": tags.get("name"),
-                                             "category": category, "lat": element.get("lat") or element.get("center", {}).get("lat"), "lon": element.get("lon") or element.get("center", {}).get("lon"),
-                                             "url": tags.get("website") or "No website found"})
-                return list_of_elements
-            elif r.status_code not in (429, 500, 502, 503, 504):
+                    category = next((c for c in categories if tags.get(CATEGORIES[c][0]) == CATEGORIES[c][1]), None)
+                    if category is None:
+                        continue
+                    poi_id = f"{element['type']}/{element['id']}"
+                    pois[poi_id] = {
+                        "poi_id": poi_id,
+                        "name": tags.get("name"),
+                        "category": category,
+                        "lat": element.get("lat") or element.get("center", {}).get("lat"),
+                        "lon": element.get("lon") or element.get("center", {}).get("lon"),
+                        "url": tags.get("website") or "No website found"
+                    }
+                return list(pois.values())
+            if r.status_code == 429:
+                time.sleep(wait_time(r, attempt))
+            elif r.status_code not in (500, 502, 503, 504):
                 break
-            print("Overpass status:", r.status_code, r.text[:300])
+            print("Overpass status:", url, r.status_code)
         except (requests.RequestException, KeyError, ValueError, TypeError) as e:
-            print("Overpass error:", e)
-        time.sleep(wait_time(r, attempt))
-    raise RuntimeError(f"Overpass failed for {category}")
+            print("Overpass error:", url, e)
+    raise RuntimeError("all Overpass servers failed or timed out")
  
 def search_pois(city, interests, radius=1000, limit=20):
     radius = max(300, min(int(radius), 5000))
@@ -140,15 +151,16 @@ def search_pois(city, interests, radius=1000, limit=20):
     if location is None:
         return {"error": f"Could not find {city}. Try adding the country, e.g. 'Paris, France'."}
     lat, lon, name = location
+    categories = tuple(sorted({c for i in interests for c in INTERESTS.get(i, [])}))
+    if not categories:
+        return {"error": "No valid interests were given."}
     pois = []
     wide_radius = min(radius * 3, 5000)
     for search_radius in (radius, wide_radius):
-        for interest in interests:
-            for category in INTERESTS.get(interest, []):
-                try:
-                    pois.extend(find_pois(lat, lon, category, radius=search_radius, limit=limit))
-                except RuntimeError as e:
-                    print(e)
+        try:
+            pois = find_pois(lat, lon, categories, radius=search_radius, limit=limit)
+        except RuntimeError as e:
+            return {"error": f"The places service is overloaded right now ({e}). Try again in a minute."}
         if pois:
             break
     if not pois:
