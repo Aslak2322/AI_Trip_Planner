@@ -24,10 +24,12 @@ DAY_COLORS = [
 load_dotenv()
 api_key = os.environ.get("OPENAI_API_KEY")
 
-client = OpenAI(api_key=api_key, timeout=60, max_retries=3)
+load_dotenv()
+api_key = os.environ.get("OPENAI_API_KEY")
 if not api_key:
     st.error("OPENAI_API_KEY is missing. Set it in .env (local) or under Secrets (Streamlit Cloud).")
     st.stop()
+client = OpenAI(api_key=api_key, timeout=60, max_retries=3)
  
 DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
 os.makedirs(DATA_DIR, exist_ok=True)
