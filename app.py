@@ -334,7 +334,8 @@ tool_schemas = [
     {
         "type": "function",
         "name": "retrieve_guides",
-        "description": "Retrieve guides for a city, that is specified by the user.",
+        "description": """Retrieve Wikivoyage travel-guide passages for a destination: local tips, neighbourhoods
+                        and practical advice. Useful when explaining why places fit the traveller.""",
         "parameters": {
             "type": "object",
             "properties": {
