@@ -44,6 +44,8 @@ OVERPASS_URLS = [
     "https://overpass.kumi.systems/api/interpreter",
     "https://overpass.private.coffee/api/interpreter",
 ]
+PHOTON_URL = "https://photon.komoot.io/api/"
+OSM_TYPES = {"N": "node", "W": "way", "R": "relation"}
 VIKIVOYAGE_URL="https://en.wikivoyage.org/w/api.php"
 
 def wait_time(response, attempt):
@@ -109,7 +111,7 @@ def find_pois(lat, lon, categories, radius=1000, limit=20):
                 url,
                 data={"data": query},
                 headers=headers,
-                timeout=(5, 25)
+                timeout=(5, 15)
             )
             if r.status_code == 200:
                 results = r.json()
@@ -141,6 +143,51 @@ def find_pois(lat, lon, categories, radius=1000, limit=20):
         except (requests.RequestException, KeyError, ValueError, TypeError) as e:
             print("Overpass error:", url, e)
     raise RuntimeError("all Overpass servers failed or timed out")
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def find_pois_photon(lat, lon, categories, radius=1000, limit=20):
+    """Fallback when Overpass is down: same OSM data via Photon."""
+    dlat = radius / 111_000                                       # metres → degrees latitude
+    dlon = radius / (111_000 * math.cos(math.radians(lat)))       # degrees of longitude shrink toward the poles
+    bbox = f"{lon - dlon},{lat - dlat},{lon + dlon},{lat + dlat}"
+
+    pois = {}
+    any_success = False
+    for category in categories:
+        key, value = CATEGORIES[category]
+        try:
+            r = requests.get(
+                PHOTON_URL,
+                params={"q": value, "osm_tag": f"{key}:{value}", "bbox": bbox,
+                        "lat": lat, "lon": lon, "limit": limit},
+                headers=headers,
+                timeout=(5, 15),
+            )
+            r.raise_for_status()
+            features = r.json().get("features", [])
+            any_success = True
+        except (requests.RequestException, ValueError) as e:
+            print("Photon error:", category, e)
+            continue
+
+        for f in features:
+            props = f.get("properties", {})
+            coords = f.get("geometry", {}).get("coordinates") or [None, None]
+            if not props.get("name") or props.get("osm_type") not in OSM_TYPES:
+                continue
+            poi_id = f"{OSM_TYPES[props['osm_type']]}/{props['osm_id']}"
+            pois[poi_id] = {
+                "poi_id": poi_id,
+                "name": props["name"],
+                "category": category,
+                "lat": coords[1],
+                "lon": coords[0],
+                "url": props.get("website") or "No website found",
+            }
+
+    if not any_success:
+        raise RuntimeError("Photon failed for every category")
+    return list(pois.values())
  
 def search_pois(city, interests, radius=1000, limit=20):
     radius = max(300, min(int(radius), 5000))
@@ -158,9 +205,14 @@ def search_pois(city, interests, radius=1000, limit=20):
     wide_radius = min(radius * 3, 5000)
     for search_radius in (radius, wide_radius):
         try:
-            pois = find_pois(lat, lon, categories, radius=search_radius, limit=limit)
+            pois = find_pois_photon(lat, lon, categories, radius=search_radius, limit=limit)
+            print(f"Photon returned {len(pois)} POIs")
         except RuntimeError as e:
-            return {"error": f"The places service is overloaded right now ({e}). Try again in a minute."}
+            print("Photon failed, trying Overpass:", e)
+            try:
+                pois = find_pois(lat, lon, categories, radius=search_radius, limit=limit)
+            except RuntimeError as e2:
+                return {"error": f"Both place services are unavailable right now ({e2}). Try again in a minute."}
         if pois:
             break
     if not pois:
@@ -395,7 +447,7 @@ def check_plan(text):
 
  
  
-def run_agent(user_message, max_steps=5, on_progress=None, time_budget=120, model="gpt-5.4-nano", fast=False):
+def run_agent(user_message, max_steps=5, on_progress=None, time_budget=120, model="gpt-5.4-nano", fast=False, require_pois=True):
     def report(msg):
         if on_progress:
             on_progress(msg)
@@ -458,7 +510,7 @@ def run_agent(user_message, max_steps=5, on_progress=None, time_budget=120, mode
         calls = [item for item in response.output if item.type == "function_call"]
         if not calls:
             try:
-                return check_plan(response.output_text), state
+                plan_text = check_plan(response.output_text)
             except ValueError as e:
                 if repaired:
                     state["error"] = f"The planner returned an invalid itinerary twice ({e}). Try again."
@@ -468,6 +520,11 @@ def run_agent(user_message, max_steps=5, on_progress=None, time_budget=120, mode
                 input_list.append({"role": "user", "content":
                     f"Your answer was not a valid itinerary: {e}. Return ONLY the corrected JSON in the required shape."})
                 continue
+            if require_pois and not state["pois"]:
+                state["error"] = ("Couldn't load real places, so no itinerary was made. "
+                                  "The place services may be unavailable. Try again in a minute.")
+                return None, state
+            return plan_text, state
  
         for call in calls:
             tool_calls_done += 1
@@ -663,7 +720,7 @@ def refine_itinerary(answer, state, request, single_day=None, on_progress=None, 
     if single_day is not None:
         message += f" Only change day {single_day}. Copy every other day exactly as it is."
 
-    new_answer, new_state = run_agent(message, on_progress=on_progress, **(agent_settings or {}))
+    new_answer, new_state = run_agent(message, on_progress=on_progress, require_pois=False, **(agent_settings or {}))
     if new_answer is None:
         return None, None, new_state["error"]
     try:
@@ -989,9 +1046,6 @@ if submitted and not errors:
         st.session_state.pop("last_change", None)
         save_state()
         st.toast("Trip planned", icon="✅")
-        if not state["pois"]:
-            st.warning("No verified places were found, so this itinerary can't be checked against the map. "
-                       "Try other interests or a larger nearby city.")
  
 if "answer" in st.session_state:
     answer = st.session_state["answer"]
