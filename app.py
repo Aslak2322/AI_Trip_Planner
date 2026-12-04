@@ -717,8 +717,11 @@ def refine_itinerary(answer, state, request, single_day=None, on_progress=None, 
         f"Current itinerary (JSON):\n{answer}\n\n"
         f"Refinement request: {request}\n\n"
         "Return the complete updated itinerary in the same JSON shape. "
-        "Keep the poi_id of every place you keep. If you need new places, call search_pois first "
-        "and only use poi_ids it returns."
+        "Keep the poi_id of every place you keep. "
+        "If the request calls for kinds of places that are not in the current itinerary "
+        "(for example parks for 'outdoors', museums for 'more history'), you MUST first call search_pois "
+        "with the matching interests (food, history, culture, outdoors) and replace places with ones it returns. "
+        "Only use poi_ids returned by search_pois."
     )
     if single_day is not None:
         message += f" Only change day {single_day}. Copy every other day exactly as it is."
