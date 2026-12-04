@@ -1,6 +1,6 @@
 # AI Trip Planner
 
-**[Live demo](https://aslak-trip-planner.streamlit.app)** ·
+**[Live demo](https://aslak-trip-planner.streamlit.app)**
 
 A Streamlit app that plans day-by-day trips with an AI agent. The agent searches **OpenStreetMap** data for real places and **Wikivoyage** for travel tips, then builds an itinerary where every stop is verified against the map data.
 
