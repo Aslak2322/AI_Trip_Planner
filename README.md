@@ -1,6 +1,6 @@
 # AI Trip Planner
 
-**[Live demo](LIVE_URL_HERE)** · **[Demo video](VIDEO_URL_HERE)**
+**[Live demo](https://aslak-trip-planner.streamlit.app)** · **[Demo video](VIDEO_URL_HERE)**
 
 A Streamlit app that plans day-by-day trips with an AI agent. The agent searches **OpenStreetMap** data for real places and **Wikivoyage** for travel tips, then builds an itinerary where every stop is verified against the map data.
 
@@ -134,7 +134,7 @@ Set in the sidebar:
 ## Performance
 
 - `@st.cache_data` on geocoding, place searches (24 h TTL) and the Wikivoyage index. Repeat searches for the same city are close to instant.
-- Failed lookups raise instead of returning `None`, so failures are **not** cached and are retried next time.
+- Failed lookups raise errors instead of returning `None`, so failures are **not** cached and are retried next time.
 - Switching to Photon as the primary place source cut a typical place search from about 45–50 s (waiting on overloaded Overpass servers) to about 2 s.
 - Fast Mode removes RAG and enforces a one-call tool limit in code, not just in the prompt.
 
