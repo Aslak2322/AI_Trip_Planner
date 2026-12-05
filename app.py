@@ -1009,6 +1009,41 @@ def render_budget(answer, budget=None):
                                "EUR": day_totals}).set_index("Day"))
     st.caption("Costs are AI estimates per person, not live prices.")
 
+def render_comparison():
+    results = st.session_state.get("comparison")
+    if not results:
+        return
+    st.subheader("Compare trip styles")
+    cols = st.columns(len(results))
+    for col, r in zip(cols, results):
+        with col:
+            st.markdown(f"#### {r['label']}")
+            if r["answer"] is None:
+                st.error(r["state"].get("error", "This variant failed."))
+                continue
+            plan = json.loads(r["answer"])
+            pois = r["state"]["pois"]
+            valid, invalid = validate_itinerary(r["answer"], pois)
+            cost = sum(b.get("estimated_cost", 0) for d in plan["days"] for b in d["blocks"])
+            seconds = sum(t["seconds"] for t in r["state"].get("trace", []))
+            st.caption(f"{len(valid)}/{len(valid) + len(invalid)} verified · ≈ €{cost:.0f} · {seconds:.0f} s")
+            for d in plan["days"]:
+                st.markdown(f"**Day {d['day']}**: {d.get('theme', '')}")
+                lines = []
+                for b in d["blocks"]:
+                    poi = pois.get(b.get("poi_id"))
+                    name = poi["name"] if poi else f"{b.get('place', '?')} (unverified)"
+                    lines.append(f"- {b.get('time', '')}: {name}")
+                st.markdown("\n".join(lines))
+            if st.button("Choose this plan", key=f"choose_{r['label']}"):
+                st.session_state["answer"] = r["answer"]
+                st.session_state["state"] = r["state"]
+                st.session_state["history"] = []
+                st.session_state.pop("last_change", None)
+                st.session_state.pop("comparison", None)
+                save_state()
+                st.rerun()
+
 def pdf_safe(text):
     """fpdf's built-in fonts only support Latin-1: swap common symbols, drop the rest (e.g. emoji)."""
     replacements = {"–": "-", "—": "-", "’": "'", "‘": "'", "“": '"', "”": '"', "…": "..."}
@@ -1107,6 +1142,11 @@ STATE_FILE = session_state_file()
 
 MODELS = ["gpt-5.4-nano", "gpt-5.4-mini"]
 PACE_STOPS = {"Relaxed": "2", "Moderate": "3", "Packed": "4–5"}
+VARIANTS = {
+    "Classic highlights": "For this variant, focus on the best-known, must-see places for the chosen interests.",
+    "Local favourites": "For this variant, prefer lesser-known places that locals like over the big tourist sights.",
+    "Mix of both": "For this variant, mix a few famous highlights with some local, lesser-known places.",
+}
 
 st.header("Trip Planner")
 st.caption("Plan a day-by-day trip with real places from OpenStreetMap and tips from Wikivoyage.")
@@ -1161,6 +1201,8 @@ with st.form("trip_form"):
         placeholder="e.g. low budget, wheelchair accessible, travelling with kids, vegetarian",
         help="Anything the plan must respect: budget, accessibility, diet, kids."
     )
+    compare = st.checkbox("Compare 3 trip styles side by side",
+        help="Plans three variants of the trip. Takes about 3× as long; Fast mode recommended.")
     submitted = st.form_submit_button("Generate itinerary")
  
 if "answer" not in st.session_state:
@@ -1193,25 +1235,43 @@ if submitted and not errors:
             f"{f['rain_chance']}% chance of rain"
             for i, f in enumerate(forecast))
         user_message += f" Weather forecast: {weather_text}. Prefer indoor activities on rainy days."
-    with st.status("Planning your trip...", expanded=True) as status:
-        answer, state = run_agent(user_message, on_progress=status.write, **agent_settings)
-        if answer is None:
-            status.update(label="Planning failed", state="error", expanded=True)
-        else:
-            status.update(label="Trip planned", state="complete", expanded=False)
-    if answer is None:
-        st.error(state["error"])
+    if compare:
+        results = []
+        with st.status("Planning 3 variants...", expanded=True) as status:
+            for label, instruction in VARIANTS.items():
+                status.write(f"**{label}**")
+                variant_message = (user_message + " " + instruction +
+                                   " Keep the requested pace, interests and budget.")
+                v_answer, v_state = run_agent(variant_message, on_progress=status.write, **agent_settings)
+                if v_answer is not None:
+                    v_state.update(user_message=variant_message, weather=forecast,
+                                   start_date=start_date.isoformat(), budget=budget)
+                results.append({"label": label, "answer": v_answer, "state": v_state})
+            status.update(label="Variants planned", state="complete", expanded=False)
+        st.session_state["comparison"] = results
     else:
-        state["user_message"] = user_message
-        state["weather"] = forecast
-        state["budget"] = budget
-        state["start_date"] = start_date.isoformat()
-        st.session_state["answer"] = answer
-        st.session_state["state"] = state
-        st.session_state["history"] = []
-        st.session_state.pop("last_change", None)
-        save_state()
-        st.toast("Trip planned", icon="✅")
+        with st.status("Planning your trip...", expanded=True) as status:
+            answer, state = run_agent(user_message, on_progress=status.write, **agent_settings)
+            if answer is None:
+                status.update(label="Planning failed", state="error", expanded=True)
+            else:
+                status.update(label="Trip planned", state="complete", expanded=False)
+        if answer is None:
+            st.error(state["error"])
+        else:
+            state["user_message"] = user_message
+            state["weather"] = forecast
+            state["start_date"] = start_date.isoformat()
+            state["budget"] = budget
+            st.session_state["answer"] = answer
+            st.session_state["state"] = state
+            st.session_state["history"] = []
+            st.session_state.pop("last_change", None)
+            st.session_state.pop("comparison", None)
+            save_state()
+            st.toast("Trip planned", icon="✅")
+
+render_comparison()
  
 if "answer" in st.session_state:
     answer = st.session_state["answer"]
