@@ -15,6 +15,7 @@ from datetime import datetime, timezone, date, timedelta
 import hashlib
 import openai
 import uuid
+from fpdf import FPDF
  
 DAY_COLORS = [
     [230, 80, 60], [70, 110, 200], [60, 170, 90], [200, 140, 60],
@@ -406,11 +407,12 @@ ONLY return valid JSON in the following shape:
         "theme": "string",
         "blocks": [
             {"time": "Morning", "poi_id": "node/123", "activity": "string", "place": "string", "explanation": "why this place fits the traveller","notes": "string",
+            "estimated_cost": 12,
             "sources": ["chunk_id of any guide text used"]}
         ]
     }
     ]
-}
+    estimated_cost is your estimate of the cost per person in EUR for that block (0 is free).
 """
  
 def render_itinerary(answer: str, pois: dict, chunks: list, city: str = "", weather=None):
@@ -439,6 +441,9 @@ def render_itinerary(answer: str, pois: dict, chunks: list, city: str = "", weat
                            f"{w['rain_chance']}% chance of rain · {w['date']}")
             if day.get("theme"):
                 st.subheader(day["theme"])
+            day_cost = sum(b.get("estimated_cost", 0) for b in day.get("blocks", []))
+            if day_cost:
+                st.caption(f"Day total ≈ €{day_cost:.0f} per person")
             for i, block in enumerate(day.get("blocks", [])):
                 with st.container(border=True):
                     poi = pois.get(block.get("poi_id"))
@@ -459,6 +464,8 @@ def render_itinerary(answer: str, pois: dict, chunks: list, city: str = "", weat
                         col_body.write(f"**Why** {block['explanation']}")
                     if block.get("notes"):
                         col_body.write(block["notes"])
+                    if block.get("estimated_cost"):
+                        col_body.caption(f"≈ €{block['estimated_cost']:.0f} per person")
                     cited = [chunk_by_id[s] for s in block.get("sources", []) if s in chunk_by_id]
                     if cited:
                         links = ", ".join(f"[{c['title']}]({c['source']})" for c in cited)
@@ -486,9 +493,14 @@ def check_plan(text):
         if not isinstance(day, dict) or not isinstance(day.get("blocks"), list):
             raise ValueError(f"day {i} has no 'blocks' list")
         day["day"] = i
-    return json.dumps(plan, ensure_ascii=False)
-
- 
+        for block in day['blocks']:
+            if not isinstance(block, dict):
+                continue
+            try:
+                block["estimated_cost"] = max(0.0, float(block.get("estimated_cost") or 0))
+            except (TypeError, ValueError):
+                block['estimated_cost'] = 0.0
+    return json.dumps(plan, ensure_ascii=False) 
  
 def run_agent(user_message, max_steps=5, on_progress=None, time_budget=120, model="gpt-5.4-nano", fast=False, require_pois=True):
     def report(msg):
@@ -807,6 +819,7 @@ def refine_itinerary(answer, state, request, single_day=None, on_progress=None, 
     seen = {c["chunk_id"] for c in state["chunks"]}
     merged_state = {
         "weather": state.get("weather"),
+        "budget": state.get("budget"),
         "start_date": state.get("start_date"),
         "pois": pois,
         "chunks": state["chunks"] + [c for c in new_state["chunks"] if c["chunk_id"] not in seen],
@@ -973,6 +986,93 @@ def render_trace(state):
         st.dataframe(df[["step", "tool", "args", "result", "seconds"]],
                      hide_index=True, use_container_width=True)
 
+def render_budget(answer, budget=None):
+    try:
+        plan = json.loads(answer)
+    except (json.JSONDecodeError, TypeError):
+        return
+    day_totals = [sum(b.get("estimated_cost", 0) for b in d.get("blocks", [])) for d in plan.get("days", [])]
+    total = sum(day_totals)
+    if not total and not budget:
+        return                          # old trip without costs and no budget set: show nothing
+
+    st.subheader("Budget")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Estimated total", f"€{total:.0f}")
+    if budget:
+        c2.metric("Budget", f"€{budget:.0f}")
+        c3.metric("Remaining", f"€{budget - total:.0f}", delta=f"{budget - total:.0f} €")
+        st.progress(min(total / budget, 1.0))
+        if total > budget:
+            st.warning(f"The estimate is €{total - budget:.0f} over budget. Try refining: \"make it cheaper\".")
+    st.bar_chart(pd.DataFrame({"Day": [f"Day {i + 1}" for i in range(len(day_totals))],
+                               "EUR": day_totals}).set_index("Day"))
+    st.caption("Costs are AI estimates per person, not live prices.")
+
+def pdf_safe(text):
+    """fpdf's built-in fonts only support Latin-1: swap common symbols, drop the rest (e.g. emoji)."""
+    replacements = {"–": "-", "—": "-", "’": "'", "‘": "'", "“": '"', "”": '"', "…": "..."}
+    for old, new in replacements.items():
+        text = text.replace(old, new)
+    return text.encode("latin-1", "ignore").decode("latin-1").strip()
+
+def build_pdf(answer, pois, chunks, weather=None, city=""):
+    plan = json.loads(answer)
+    chunk_by_id = {c["chunk_id"]: c for c in chunks}
+    pdf = FPDF()
+    pdf.set_auto_page_break(auto=True, margin=15)
+    pdf.add_page()
+
+    pdf.set_font("Helvetica", "B", 18)
+    pdf.multi_cell(0, 9, pdf_safe(plan.get("title", "Your itinerary")), new_x="LMARGIN", new_y="NEXT")
+    if city:
+        pdf.set_font("Helvetica", "", 10)
+        pdf.cell(0, 6, pdf_safe(city), new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(4)
+
+    for d_idx, day in enumerate(plan.get("days", [])):
+        pdf.set_font("Helvetica", "B", 14)
+        heading = f"Day {day.get('day', d_idx + 1)}"
+        if day.get("theme"):
+            heading += f" - {day['theme']}"
+        pdf.multi_cell(0, 8, pdf_safe(heading), new_x="LMARGIN", new_y="NEXT")
+
+        if weather and d_idx < len(weather):
+            w = weather[d_idx]
+            pdf.set_font("Helvetica", "I", 10)
+            pdf.cell(0, 6, pdf_safe(f"{w['date']}: {w['summary']}, {w['t_min']:.0f}-{w['t_max']:.0f} °C, "
+                                    f"{w['rain_chance']}% chance of rain"), new_x="LMARGIN", new_y="NEXT")
+
+        for block in day.get("blocks", []):
+            pdf.ln(2)
+            pdf.set_font("Helvetica", "B", 11)
+            pdf.multi_cell(0, 6, pdf_safe(f"{block.get('time', '')}: {block.get('activity', '')}"),
+                           new_x="LMARGIN", new_y="NEXT")
+            pdf.set_font("Helvetica", "", 10)
+            poi = pois.get(block.get("poi_id"))
+            place = f"{poi['name']} ({poi['category']})" if poi else f"{block.get('place', '')} (unverified)"
+            pdf.multi_cell(0, 5, pdf_safe(f"Place: {place}"), new_x="LMARGIN", new_y="NEXT")
+            if block.get("explanation"):
+                pdf.multi_cell(0, 5, pdf_safe(f"Why: {block['explanation']}"), new_x="LMARGIN", new_y="NEXT")
+            if block.get("notes"):
+                pdf.multi_cell(0, 5, pdf_safe(f"Notes: {block['notes']}"), new_x="LMARGIN", new_y="NEXT")
+            if block.get("estimated_cost"):
+                pdf.multi_cell(0, 5, f"Estimated cost: EUR {block['estimated_cost']:.0f}",
+                               new_x="LMARGIN", new_y="NEXT")
+            for s in block.get("sources", []):
+                if s in chunk_by_id:
+                    c = chunk_by_id[s]
+                    pdf.set_text_color(40, 80, 200)
+                    pdf.cell(0, 5, pdf_safe(f"Source: {c['title']} (Wikivoyage)"), link=c["source"],
+                             new_x="LMARGIN", new_y="NEXT")
+                    pdf.set_text_color(0, 0, 0)
+        pdf.ln(5)
+
+    pdf.set_font("Helvetica", "I", 8)
+    pdf.multi_cell(0, 4, "Generated by AI Trip Planner. Place data (c) OpenStreetMap contributors, "
+                         "travel tips from Wikivoyage (CC BY-SA).", new_x="LMARGIN", new_y="NEXT")
+    return bytes(pdf.output())
+
 def validate_inputs(destination, interests, constraints):
     errors = []
     destination = destination.strip()
@@ -1047,6 +1147,8 @@ with st.form("trip_form"):
     days = st.number_input("Trip length (days)", min_value=1, max_value=7, value=2, help="1-7 days.")
     start_date = st.date_input("Start date", value=date.today() + timedelta(days=7),
         min_value=date.today(), help="Weather forecasts are available up to about 16 days ahead.")
+    budget = st.number_input("Budget per person (EUR)", min_value=0, value=0, step=50,
+        help="For food and activities over the whole trip, excluding travel and accommodation. 0 = no budget.")
     pace = st.selectbox("Pace", ["Relaxed", "Moderate", "Packed"], index=1, help="Relaxed ≈ 2 stops a day, Moderate ≈ 3, Packed ≈ 4–5.")
     interests = st.multiselect(
         "Interests",
@@ -1080,6 +1182,9 @@ if submitted and not errors:
         f"Interests: {', '.join(interests)}. "
         f"Constraints: {constraints or 'none'}. "
     )
+    if budget:
+        user_message += (f" Budget: about {budget} EUR per person for food and activities over the whole trip. "
+                         "Stay within it and prefer free or cheap places when needed. ")
     lat, lon, _ = geocoder(destination)
     forecast = get_forecast(lat, lon, start_date, days)
     if forecast:
@@ -1099,6 +1204,7 @@ if submitted and not errors:
     else:
         state["user_message"] = user_message
         state["weather"] = forecast
+        state["budget"] = budget
         state["start_date"] = start_date.isoformat()
         st.session_state["answer"] = answer
         st.session_state["state"] = state
@@ -1122,6 +1228,7 @@ if "answer" in st.session_state:
             show_comparison(last["before"], last["after"])
  
     render_itinerary(answer, state["pois"], state["chunks"], city_key(state.get("city")), weather=state.get("weather"))
+    render_budget(answer, state.get("budget"))
  
     valid, invalid = validate_itinerary(answer, state['pois'])
     total = len(valid) + len(invalid)
@@ -1135,17 +1242,21 @@ if "answer" in st.session_state:
  
     try:
         plan = json.loads(answer)
-        export = {
-            "itinerary": plan,
-            "pois": state["pois"],
-            "sources": state["chunks"],
-        }
+        export = {"itinerary": plan, "pois": state["pois"], "sources": state["chunks"]}
         city = (state.get("city") or "trip").split(",")[0]
-        st.download_button(
+        col_json, col_pdf = st.columns(2)
+        col_json.download_button(
             label="Download itinerary (JSON)",
             data=json.dumps(export, ensure_ascii=False, indent=2),
             file_name=f"itinerary_{city}.json".replace(" ", "_"),
-            mime="application/json"
+            mime="application/json",
+        )
+        col_pdf.download_button(
+            label="Download itinerary (PDF)",
+            data=build_pdf(answer, state["pois"], state["chunks"],
+                           weather=state.get("weather"), city=state.get("city") or ""),
+            file_name=f"itinerary_{city}.pdf".replace(" ", "_"),
+            mime="application/pdf",
         )
     except json.JSONDecodeError:
         st.warning("Itinerary is not valid JSON, so it can't be exported")

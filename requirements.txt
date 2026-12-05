@@ -5,3 +5,4 @@ requests
 scikit-learn
 pandas
 pydeck
+fpdf2
