@@ -11,7 +11,7 @@ import json
 import pydeck as pdk
 import pandas as pd
 import math
-from datetime import datetime, timezone
+from datetime import datetime, timezone, date, timedelta
 import hashlib
 import openai
 import uuid
@@ -20,9 +20,6 @@ DAY_COLORS = [
     [230, 80, 60], [70, 110, 200], [60, 170, 90], [200, 140, 60],
     [160, 80, 190], [40, 170, 180], [220, 90, 150],
 ]
- 
-load_dotenv()
-api_key = os.environ.get("OPENAI_API_KEY")
 
 load_dotenv()
 api_key = os.environ.get("OPENAI_API_KEY")
@@ -49,6 +46,14 @@ OVERPASS_URLS = [
 PHOTON_URL = "https://photon.komoot.io/api/"
 OSM_TYPES = {"N": "node", "W": "way", "R": "relation"}
 VIKIVOYAGE_URL="https://en.wikivoyage.org/w/api.php"
+WEATHER_URL = "https://api.open-meteo.com/v1/forecast"
+WEATHER_CODES = {
+    0: "☀️ Clear", 1: "🌤️ Mostly clear", 2: "⛅ Partly cloudy", 3: "☁️ Overcast",
+    45: "🌫️ Fog", 48: "🌫️ Fog", 51: "🌦️ Drizzle", 53: "🌦️ Drizzle", 55: "🌦️ Drizzle",
+    61: "🌧️ Rain", 63: "🌧️ Rain", 65: "🌧️ Heavy rain", 71: "🌨️ Snow", 73: "🌨️ Snow",
+    75: "🌨️ Heavy snow", 80: "🌦️ Showers", 81: "🌦️ Showers", 82: "⛈️ Heavy showers",
+    95: "⛈️ Thunderstorm", 96: "⛈️ Thunderstorm", 99: "⛈️ Thunderstorm",
+}
 
 def wait_time(response, attempt):
     """Use the server's Retry-After if it sends one, otherwise 1, 2, 4, 8 s."""
@@ -104,7 +109,7 @@ def find_pois(lat, lon, categories, radius=1000, limit=20):
     for category in categories:
         key, value = CATEGORIES[category]
         parts.append(f'nwr["{key}"="{value}"]["name"](around:{radius},{lat},{lon});\nout center {limit};')
-    query = "[out:json][timeout:20];\n" + "\n".join(parts)
+    query = "[out:json][timeout:12];\n" + "\n".join(parts)
 
     for attempt, url in enumerate(OVERPASS_URLS):
         r = None
@@ -303,6 +308,37 @@ def search_chunks(destination, query, k=3):
                 })
  
     return results
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_forecast(lat, lon, start, days):
+    "Daily forecast for the trip. Returns none if the days are beyond the forecast window"
+    last_forecast_day = date.today() + timedelta(days=15)
+    if start > last_forecast_day:
+        return None                                  
+    end = min(start + timedelta(days=days - 1), last_forecast_day)
+    try:
+        r = requests.get(WEATHER_URL, params={
+            "latitude": lat, "longitude": lon, "timezone": "auto",
+            "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max",
+            "start_date": start.isoformat(), "end_date": end.isoformat(),
+        }, headers=headers, timeout=10)
+        r.raise_for_status()
+        d = r.json()['daily']
+    except (requests.RequestException, KeyError, ValueError):
+        return None
+    forecast = []
+    for i in range(len(d["time"])):
+        t_max, t_min = d["temperature_2m_max"][i], d["temperature_2m_min"][i]
+        if t_max is None or t_min is None:
+            break                       # no usable data from here on
+        forecast.append({
+            "date": d["time"][i],
+            "summary": WEATHER_CODES.get(d["weather_code"][i], "Unknown"),
+            "t_max": t_max,
+            "t_min": t_min,
+            "rain_chance": d["precipitation_probability_max"][i] or 0,
+        })
+    return forecast or None
  
 tool_schemas = [
     {
@@ -377,7 +413,7 @@ ONLY return valid JSON in the following shape:
 }
 """
  
-def render_itinerary(answer: str, pois: dict, chunks: list, city: str = ""):
+def render_itinerary(answer: str, pois: dict, chunks: list, city: str = "", weather=None):
     try:
         plan = json.loads(answer)
     except (json.JSONDecodeError, TypeError):
@@ -395,8 +431,12 @@ def render_itinerary(answer: str, pois: dict, chunks: list, city: str = ""):
     tabs = st.tabs([f"Day {d.get('day', i + 1)}" for i, d in enumerate(days)])
     chunk_by_id = {c["chunk_id"]: c for c in chunks}
     itin_id = hashlib.md5(answer.encode()).hexdigest()[:10]   # add `import hashlib` at the top
-    for tab, day in zip(tabs, days):
+    for d_idx, (tab, day) in enumerate(zip(tabs, days)):
         with tab:
+            if weather and d_idx < len(weather):
+                w = weather[d_idx]
+                st.caption(f"{w['summary']} · {w['t_min']:.0f}–{w['t_max']:.0f} °C · "
+                           f"{w['rain_chance']}% chance of rain · {w['date']}")
             if day.get("theme"):
                 st.subheader(day["theme"])
             for i, block in enumerate(day.get("blocks", [])):
@@ -766,6 +806,8 @@ def refine_itinerary(answer, state, request, single_day=None, on_progress=None, 
  
     seen = {c["chunk_id"] for c in state["chunks"]}
     merged_state = {
+        "weather": state.get("weather"),
+        "start_date": state.get("start_date"),
         "pois": pois,
         "chunks": state["chunks"] + [c for c in new_state["chunks"] if c["chunk_id"] not in seen],
         "city": new_state["city"] or state.get("city"),
@@ -1003,6 +1045,8 @@ agent_settings = {
 with st.form("trip_form"):
     destination = st.text_input("Destination", placeholder="e.g. Copenhagen", help="A city or town. Add the country if the name is ambiguous, e.g. 'Paris, Texas'.")
     days = st.number_input("Trip length (days)", min_value=1, max_value=7, value=2, help="1-7 days.")
+    start_date = st.date_input("Start date", value=date.today() + timedelta(days=7),
+        min_value=date.today(), help="Weather forecasts are available up to about 16 days ahead.")
     pace = st.selectbox("Pace", ["Relaxed", "Moderate", "Packed"], index=1, help="Relaxed ≈ 2 stops a day, Moderate ≈ 3, Packed ≈ 4–5.")
     interests = st.multiselect(
         "Interests",
@@ -1036,6 +1080,14 @@ if submitted and not errors:
         f"Interests: {', '.join(interests)}. "
         f"Constraints: {constraints or 'none'}. "
     )
+    lat, lon, _ = geocoder(destination)
+    forecast = get_forecast(lat, lon, start_date, days)
+    if forecast:
+        weather_text = "; ".join(
+            f"Day {i + 1} ({f['date']}): {f['summary']}, {f['t_min']:.0f}–{f['t_max']:.0f}°C, "
+            f"{f['rain_chance']}% chance of rain"
+            for i, f in enumerate(forecast))
+        user_message += f" Weather forecast: {weather_text}. Prefer indoor activities on rainy days."
     with st.status("Planning your trip...", expanded=True) as status:
         answer, state = run_agent(user_message, on_progress=status.write, **agent_settings)
         if answer is None:
@@ -1046,6 +1098,8 @@ if submitted and not errors:
         st.error(state["error"])
     else:
         state["user_message"] = user_message
+        state["weather"] = forecast
+        state["start_date"] = start_date.isoformat()
         st.session_state["answer"] = answer
         st.session_state["state"] = state
         st.session_state["history"] = []
@@ -1067,7 +1121,7 @@ if "answer" in st.session_state:
                 st.info(last["note"])
             show_comparison(last["before"], last["after"])
  
-    render_itinerary(answer, state['pois'], state["chunks"], city_key(state.get("city")))
+    render_itinerary(answer, state["pois"], state["chunks"], city_key(state.get("city")), weather=state.get("weather"))
  
     valid, invalid = validate_itinerary(answer, state['pois'])
     total = len(valid) + len(invalid)
