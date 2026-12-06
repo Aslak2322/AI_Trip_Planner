@@ -6,3 +6,5 @@ scikit-learn
 pandas
 pydeck
 fpdf2
+sqlalchemy
+psycopg2-binary
