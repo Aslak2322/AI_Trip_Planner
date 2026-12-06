@@ -16,6 +16,7 @@ import hashlib
 import openai
 import uuid
 from fpdf import FPDF
+import base64
  
 DAY_COLORS = [
     [230, 80, 60], [70, 110, 200], [60, 170, 90], [200, 140, 60],
@@ -31,6 +32,8 @@ client = OpenAI(api_key=api_key, timeout=60, max_retries=3)
  
 DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
 os.makedirs(DATA_DIR, exist_ok=True)
+IMAGE_DIR = os.path.join(DATA_DIR, "images")
+os.makedirs(IMAGE_DIR, exist_ok=True)
  
 FEEDBACK_FILE = os.path.join(DATA_DIR, "feedback.jsonl")
  
@@ -55,6 +58,8 @@ WEATHER_CODES = {
     75: "🌨️ Heavy snow", 80: "🌦️ Showers", 81: "🌦️ Showers", 82: "⛈️ Heavy showers",
     95: "⛈️ Thunderstorm", 96: "⛈️ Thunderstorm", 99: "⛈️ Thunderstorm",
 }
+IMAGE_MODEL = "gpt-image-2.5-flare"
+MAX_AI_IMAGES_PER_SESSION = 3
 
 def wait_time(response, attempt):
     """Use the server's Retry-After if it sends one, otherwise 1, 2, 4, 8 s."""
@@ -340,6 +345,65 @@ def get_forecast(lat, lon, start, days):
             "rain_chance": d["precipitation_probability_max"][i] or 0,
         })
     return forecast or None
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def destination_photo(title):
+    """Banner/lead image of the destination's Wikivoyage page, or None if it has none."""
+    r = requests.get(VIKIVOYAGE_URL, params={
+        "action": "query", "prop": "pageimages", "piprop": "thumbnail|name",
+        "pithumbsize": 1200, "titles": title, "redirects": 1, "format": "json",
+    }, headers=headers, timeout=10)
+    r.raise_for_status()
+    page = next(iter(r.json()["query"]["pages"].values()), {})
+    thumb = page.get("thumbnail", {}).get("source")
+    if not thumb:
+        return None
+    name = page.get("pageimage")
+    return {"url": thumb,
+            "file_page": f"https://commons.wikimedia.org/wiki/File:{name}" if name else None}
+
+def generate_destination_image(destination):
+    """Generate (or reuse) an AI illustration of the destination. Returns the file path."""
+    path = os.path.join(IMAGE_DIR, hashlib.md5(destination.lower().encode()).hexdigest() + ".png")
+    if os.path.exists(path):
+        return path
+    prompt = (f"A bright, inviting travel-poster style illustration of {destination}, "
+              "capturing its typical atmosphere and architecture. No text, no logos, no people's faces.")
+    result = client.images.generate(model=IMAGE_MODEL, prompt=prompt, size="1536x1024", quality="low")
+    with open(path, "wb") as f:
+        f.write(base64.b64decode(result.data[0].b64_json))
+    return path
+
+def render_destination_header(state):
+    destination = state.get("destination") or (state.get("city") or "").split(",")[0]
+    if not destination:
+        return
+
+    try:
+        photo = destination_photo(destination)
+    except (requests.RequestException, KeyError, ValueError):
+        photo = None
+    if photo:
+        st.image(photo["url"])
+        credit = f"[Wikimedia Commons]({photo['file_page']})" if photo["file_page"] else "Wikivoyage"
+        st.caption(f"Photo of {destination} via {credit}")
+
+    ai_path = os.path.join(IMAGE_DIR, hashlib.md5(destination.lower().encode()).hexdigest() + ".png")
+    if os.path.exists(ai_path):
+        st.image(ai_path)
+        st.caption("✨ AI-generated illustration, not a photo.")
+    else:
+        used = st.session_state.get("ai_images_used", 0)
+        if st.button("✨ Generate AI preview", disabled=used >= MAX_AI_IMAGES_PER_SESSION,
+                     help=f"Creates an illustration of {destination}. Max {MAX_AI_IMAGES_PER_SESSION} per session."):
+            with st.spinner("Generating image..."):
+                try:
+                    generate_destination_image(destination)
+                    st.session_state["ai_images_used"] = used + 1
+                except openai.OpenAIError as e:
+                    st.error(f"Couldn't generate an image: {e}")
+                    return
+            st.rerun()
  
 tool_schemas = [
     {
@@ -826,6 +890,7 @@ def refine_itinerary(answer, state, request, single_day=None, on_progress=None, 
         "city": new_state["city"] or state.get("city"),
         "trace": state.get("trace", []) + new_state["trace"],
         "user_message": state.get("user_message"),
+        "destination": state.get("destination"),
     }
     return new_answer, merged_state, note
  
@@ -1245,7 +1310,7 @@ if submitted and not errors:
                 v_answer, v_state = run_agent(variant_message, on_progress=status.write, **agent_settings)
                 if v_answer is not None:
                     v_state.update(user_message=variant_message, weather=forecast,
-                                   start_date=start_date.isoformat(), budget=budget)
+                                   start_date=start_date.isoformat(), budget=budget, destination=destination)
                 results.append({"label": label, "answer": v_answer, "state": v_state})
             status.update(label="Variants planned", state="complete", expanded=False)
         st.session_state["comparison"] = results
@@ -1263,6 +1328,7 @@ if submitted and not errors:
             state["weather"] = forecast
             state["start_date"] = start_date.isoformat()
             state["budget"] = budget
+            state["destination"] = destination
             st.session_state["answer"] = answer
             st.session_state["state"] = state
             st.session_state["history"] = []
@@ -1286,7 +1352,8 @@ if "answer" in st.session_state:
             if last.get("note"):
                 st.info(last["note"])
             show_comparison(last["before"], last["after"])
- 
+
+    render_destination_header(state)
     render_itinerary(answer, state["pois"], state["chunks"], city_key(state.get("city")), weather=state.get("weather"))
     render_budget(answer, state.get("budget"))
  
