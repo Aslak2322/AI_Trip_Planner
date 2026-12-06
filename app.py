@@ -17,6 +17,7 @@ import openai
 import uuid
 from fpdf import FPDF
 import base64
+from sqlalchemy import text
  
 DAY_COLORS = [
     [230, 80, 60], [70, 110, 200], [60, 170, 90], [200, 140, 60],
@@ -36,6 +37,58 @@ IMAGE_DIR = os.path.join(DATA_DIR, "images")
 os.makedirs(IMAGE_DIR, exist_ok=True)
  
 FEEDBACK_FILE = os.path.join(DATA_DIR, "feedback.jsonl")
+
+# ---------- Database ----------
+@st.cache_resource(show_spinner=False)
+def get_db():
+    """The SQL connection, or None if no database is configured."""
+    try:
+        return st.connection("db", type="sql")
+    except Exception as e:
+        print(f"Database unavailable: {e}")
+        return None
+
+def db_execute(sql, params=None):
+    """Run an INSERT. Returns True if it worked. Never crashes the app."""
+    conn = get_db()
+    if conn is None:
+        return False
+    try:
+        with conn.session as s:
+            s.execute(text(sql), params or {})
+            s.commit()
+        return True
+    except Exception as e:
+        print(f"Database write failed: {e}")
+        return False
+
+def db_query(sql, params=None, ttl=0):
+    """Run a SELECT and return a DataFrame, or None if the database isn't available."""
+    conn = get_db()
+    if conn is None:
+        return None
+    try:
+        return conn.query(sql, params=params, ttl=ttl)
+    except Exception as e:
+        print(f"Database read failed: {e}")
+        return None
+
+def log_event(event, **props):
+    db_execute(
+        "insert into events (session_id, event, props) values (:sid, :event, cast(:props as jsonb))",
+        {"sid": SESSION_ID, "event": event, "props": json.dumps(props, ensure_ascii=False)},
+    )
+
+def log_search(destination, days, pace, interests, success, seconds, model, fast, compare):
+    db_execute(
+        """insert into searches (session_id, destination, days, pace, interests,
+                                 fast_mode, compare, success, total_seconds, model)
+           values (:sid, :destination, :days, :pace, :interests,
+                   :fast, :compare, :success, :seconds, :model)""",
+        {"sid": SESSION_ID, "destination": destination, "days": int(days), "pace": pace,
+         "interests": list(interests), "fast": fast, "compare": compare,
+         "success": bool(success), "seconds": round(seconds, 1), "model": model},
+    )
  
 # Set USER_AGENT in your .env, e.g. USER_AGENT="trip-planner-capstone/1.0 (your contact)"
 user_agent = os.environ.get("USER_AGENT", "trip-planner-capstone/1.0")
@@ -400,6 +453,7 @@ def render_destination_header(state):
                 try:
                     generate_destination_image(destination)
                     st.session_state["ai_images_used"] = used + 1
+                    log_event("ai_image", destination=destination)
                 except openai.OpenAIError as e:
                     st.error(f"Couldn't generate an image: {e}")
                     return
@@ -958,6 +1012,7 @@ def render_refine_panel(answer, state, agent_settings):
                 state="error" if new_answer is None else "complete",
                 expanded=False,
             )
+        log_event("refine", scope=scope, success=new_answer is not None)
         if new_answer is None:
             st.session_state["refine_error"] = note
         else:
@@ -979,25 +1034,32 @@ DOWNVOTE_PENALTY = -0.35
 def city_key(display_name):
     return (display_name or "").split(",")[0].strip().lower()   # "københavn"
 
-def read_feedback():
-    events = []
+def read_feedback(city):
+    df = db_query(
+        "select city, poi_id, name, category, vote, widget from feedback where city = :city order by id",
+        params={"city": city},
+    )
+    if df is not None:
+        return df.to_dict("records")
+    events = []                      # fallback: the local file
     try:
         with open(FEEDBACK_FILE, encoding="utf-8") as f:
             for line in f:
                 if line.strip():
                     try:
-                        events.append(json.loads(line))
+                        e = json.loads(line)
                     except json.JSONDecodeError:
-                        pass
+                        continue
+                    if e.get("city") == city:
+                        events.append(e)
     except FileNotFoundError:
         pass
     return events
 
 def latest_votes(city):
     latest = {}
-    for e in read_feedback():
-        if e.get("city") == city:
-            latest[e["widget"]] = e
+    for e in read_feedback(city):
+        latest[e["widget"]] = e
     return [e for e in latest.values() if e.get("vote") in (1, -1)]
 
 def compute_boosts(city):
@@ -1019,8 +1081,14 @@ def on_poi_feedback(widget_key, poi, city):
         "vote": vote,
         "widget": widget_key,
     }
-    with open(FEEDBACK_FILE, "a", encoding="utf-8") as f:
-        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    saved = db_execute(
+        """insert into feedback (city, poi_id, name, category, vote, widget)
+           values (:city, :poi_id, :name, :category, :vote, :widget)""",
+        {k: v for k, v in entry.items() if k != "timestamp"},
+    )
+    if not saved:                    # no database: keep using the file
+        with open(FEEDBACK_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 def render_feedback_stats(city):
     votes = latest_votes(city)
@@ -1033,6 +1101,48 @@ def render_feedback_stats(city):
     stats["boost"] = stats["up"] * UPVOTE_BOOST + stats["down"] * DOWNVOTE_PENALTY
     with st.expander(f"Traveller feedback for {city.title()}"):
         st.dataframe(stats.sort_values("boost", ascending=False), hide_index=True)
+
+def render_search_history():
+    df = db_query(
+        """select created_at, destination, days, pace from searches
+           where session_id = :sid and success order by created_at desc limit 10""",
+        params={"sid": SESSION_ID},
+    )
+    if df is None or df.empty:
+        return
+    st.subheader("Your recent searches")
+    for row in df.itertuples():
+        st.caption(f"{row.created_at:%d %b %H:%M} · {row.destination} · {row.days} days · {row.pace}")
+
+def render_analytics():
+    with st.expander("📊 Usage analytics"):
+        searches = db_query(
+            "select created_at, destination, days, success, total_seconds, model, fast_mode "
+            "from searches order by created_at desc", ttl=60)
+        if searches is None:
+            st.caption("Analytics need a database connection.")
+            return
+        if searches.empty:
+            st.caption("No trips planned yet.")
+            return
+        ok = searches[searches["success"]]
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Trips planned", len(searches))
+        c2.metric("Success rate", f"{searches['success'].mean():.0%}")
+        c3.metric("Avg planning time", f"{ok['total_seconds'].mean():.0f} s" if not ok.empty else "–")
+        c4.metric("Fast mode", f"{searches['fast_mode'].mean():.0%}")
+
+        st.markdown("**Top destinations**")
+        cities = searches["destination"].str.split(",").str[0].str.strip().str.title()
+        st.bar_chart(cities.value_counts().head(10))
+
+        events = db_query("select event, count(*) as n from events group by event order by n desc", ttl=60)
+        if events is not None and not events.empty:
+            st.markdown("**Actions**")
+            st.bar_chart(events.set_index("event")["n"])
+
+        st.markdown("**Recent searches (all users)**")
+        st.dataframe(searches.head(20), hide_index=True)
 
 def render_trace(state):
     trace = state.get("trace", [])
@@ -1049,7 +1159,7 @@ def render_trace(state):
         st.caption("Time per step type")
         st.bar_chart(df.groupby("tool")["seconds"].sum(), horizontal=True)
         st.dataframe(df[["step", "tool", "args", "result", "seconds"]],
-                     hide_index=True, use_container_width=True)
+                     hide_index=True, width="stretch")
 
 def render_budget(answer, budget=None):
     try:
@@ -1204,6 +1314,7 @@ def session_state_file():
         st.query_params["sid"] = sid
     return os.path.join(DATA_DIR, f"state_{sid}.json")
 STATE_FILE = session_state_file()
+SESSION_ID = st.query_params.get("sid", "")
 
 MODELS = ["gpt-5.4-nano", "gpt-5.4-mini"]
 PACE_STOPS = {"Relaxed": "2", "Moderate": "3", "Packed": "4–5"}
@@ -1242,6 +1353,8 @@ with st.sidebar:
         if os.path.exists(STATE_FILE):
             os.remove(STATE_FILE)
         st.rerun()
+    st.divider()
+    render_search_history()
 
 agent_settings = {
     "model": model, "fast": fast_mode, "max_steps": max_steps, "time_budget": time_budget
@@ -1300,6 +1413,7 @@ if submitted and not errors:
             f"{f['rain_chance']}% chance of rain"
             for i, f in enumerate(forecast))
         user_message += f" Weather forecast: {weather_text}. Prefer indoor activities on rainy days."
+    t_start = time.time()
     if compare:
         results = []
         with st.status("Planning 3 variants...", expanded=True) as status:
@@ -1314,6 +1428,9 @@ if submitted and not errors:
                 results.append({"label": label, "answer": v_answer, "state": v_state})
             status.update(label="Variants planned", state="complete", expanded=False)
         st.session_state["comparison"] = results
+        log_search(destination, days, pace, interests,
+            any(r["answer"] for r in results), time.time() - t_start,
+            model, fast_mode, compare=True)
     else:
         with st.status("Planning your trip...", expanded=True) as status:
             answer, state = run_agent(user_message, on_progress=status.write, **agent_settings)
@@ -1321,6 +1438,8 @@ if submitted and not errors:
                 status.update(label="Planning failed", state="error", expanded=True)
             else:
                 status.update(label="Trip planned", state="complete", expanded=False)
+        log_search(destination, days, pace, interests, answer is not None,
+            time.time() - t_start, model, fast_mode, compare=False)
         if answer is None:
             st.error(state["error"])
         else:
@@ -1377,6 +1496,7 @@ if "answer" in st.session_state:
             data=json.dumps(export, ensure_ascii=False, indent=2),
             file_name=f"itinerary_{city}.json".replace(" ", "_"),
             mime="application/json",
+            on_click=log_event, args=("json_download",), kwargs={"city": city},
         )
         col_pdf.download_button(
             label="Download itinerary (PDF)",
@@ -1384,12 +1504,14 @@ if "answer" in st.session_state:
                            weather=state.get("weather"), city=state.get("city") or ""),
             file_name=f"itinerary_{city}.pdf".replace(" ", "_"),
             mime="application/pdf",
+            on_click=log_event, args=("pdf_download",), kwargs={"city": city},
         )
     except json.JSONDecodeError:
         st.warning("Itinerary is not valid JSON, so it can't be exported")
  
     render_refine_panel(answer, state, agent_settings)
     render_feedback_stats(city_key(state.get("city")))
+render_analytics()
  
 
 
