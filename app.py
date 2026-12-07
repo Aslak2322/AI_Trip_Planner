@@ -75,20 +75,37 @@ def db_query(sql, params=None, ttl=0):
 
 def log_event(event, **props):
     db_execute(
-        "insert into events (session_id, event, props) values (:sid, :event, cast(:props as jsonb))",
-        {"sid": SESSION_ID, "event": event, "props": json.dumps(props, ensure_ascii=False)},
+        "insert into events (session_id, user_email, event, props) "
+        "values (:sid, :email, :event, cast(:props as jsonb))",
+        {"sid": SESSION_ID, "email": current_user(), "event": event,
+         "props": json.dumps(props, ensure_ascii=False)},
     )
 
 def log_search(destination, days, pace, interests, success, seconds, model, fast, compare):
     db_execute(
-        """insert into searches (session_id, destination, days, pace, interests,
+        """insert into searches (session_id, user_email, destination, days, pace, interests,
                                  fast_mode, compare, success, total_seconds, model)
-           values (:sid, :destination, :days, :pace, :interests,
+           values (:sid, :email, :destination, :days, :pace, :interests,
                    :fast, :compare, :success, :seconds, :model)""",
-        {"sid": SESSION_ID, "destination": destination, "days": int(days), "pace": pace,
+        {"sid": SESSION_ID, "email": current_user(), "destination": destination, "days": int(days), "pace": pace,
          "interests": list(interests), "fast": fast, "compare": compare,
          "success": bool(success), "seconds": round(seconds, 1), "model": model},
     )
+
+# ---------- Login ----------
+def auth_configured():
+    """True if [auth] is in the secrets, so login is possible."""
+    try:
+        return "auth" in st.secrets
+    except Exception:
+        return False
+
+def current_user():
+    """The logged-in user's email, or None."""
+    try:
+        return st.user.email if st.user.is_logged_in else None
+    except Exception:
+        return None
  
 # Set USER_AGENT in your .env, e.g. USER_AGENT="trip-planner-capstone/1.0 (your contact)"
 user_agent = os.environ.get("USER_AGENT", "trip-planner-capstone/1.0")
@@ -1103,10 +1120,15 @@ def render_feedback_stats(city):
         st.dataframe(stats.sort_values("boost", ascending=False), hide_index=True)
 
 def render_search_history():
+    email = current_user()
+    if email:
+        where, params = "user_email = :key", {"key": email}
+    else:
+        where, params = "session_id = :key", {"key": SESSION_ID}
     df = db_query(
-        """select created_at, destination, days, pace from searches
-           where session_id = :sid and success order by created_at desc limit 10""",
-        params={"sid": SESSION_ID},
+        f"""select created_at, destination, days, pace from searches
+            where {where} and success order by created_at desc limit 10""",
+        params=params,
     )
     if df is None or df.empty:
         return
@@ -1143,6 +1165,76 @@ def render_analytics():
 
         st.markdown("**Recent searches (all users)**")
         st.dataframe(searches.head(20), hide_index=True)
+
+def save_trip(answer, state):
+    email = current_user()
+    if not email:
+        return False
+    try:
+        title = json.loads(answer).get("title")
+    except json.JSONDecodeError:
+        title = None
+    return db_execute(
+        """insert into trips (user_email, destination, title, answer, state)
+           values (:email, :destination, :title, :answer, cast(:state as jsonb))""",
+        {"email": email, "destination": state.get("destination"), "title": title,
+         "answer": answer, "state": json.dumps(state, ensure_ascii=False)},
+    )
+
+def list_trips(email):
+    return db_query(
+        """select id, created_at, destination, title from trips
+           where user_email = :email order by created_at desc""",
+        params={"email": email},
+    )
+
+def load_trip(trip_id, email):
+    df = db_query(
+        "select answer, state from trips where id = :id and user_email = :email",
+        params={"id": trip_id, "email": email},
+    )
+    if df is None or df.empty:
+        return None
+    row = df.iloc[0]
+    state = row["state"]
+    if isinstance(state, str):           # some drivers return jsonb as text
+        state = json.loads(state)
+    return row["answer"], state
+
+def delete_trip(trip_id, email):
+    return db_execute(
+        "delete from trips where id = :id and user_email = :email",
+        {"id": trip_id, "email": email},
+    )
+
+def render_my_trips():
+    email = current_user()
+    if not email:
+        return
+    st.subheader("My trips")
+    trips = list_trips(email)
+    if trips is None or trips.empty:
+        st.caption("No saved trips yet.")
+        return
+    options = {int(r.id): f"{r.title or r.destination} · {r.created_at:%d %b}"
+               for r in trips.itertuples()}
+    trip_id = st.selectbox("Saved trips", list(options), format_func=options.get,
+                           label_visibility="collapsed")
+    c_open, c_del = st.columns(2)
+    if c_open.button("Open", width="stretch"):
+        trip = load_trip(trip_id, email)
+        if trip:
+            st.session_state["answer"], st.session_state["state"] = trip
+            st.session_state["history"] = []
+            st.session_state.pop("last_change", None)
+            st.session_state.pop("comparison", None)
+            save_state()
+            log_event("open_trip")
+            st.rerun()
+    if c_del.button("Delete", width="stretch"):
+        delete_trip(trip_id, email)
+        log_event("delete_trip")
+        st.rerun()
 
 def render_trace(state):
     trace = state.get("trace", [])
@@ -1336,6 +1428,15 @@ with st.expander("How it works"):
 """)
     
 with st.sidebar:
+    if auth_configured():
+        if st.user.is_logged_in:
+            st.caption(f"Logged in as **{st.user.name}**")
+            st.button("Log out", on_click=st.logout)
+            render_my_trips()
+        else:
+            st.button("Log in with Google", on_click=st.login,
+                    help="Log in to save trips to your account.")
+        st.divider()
     st.header("Settings")
     model = st.selectbox("Model", MODELS, 
         help="Smaller models are faster and cheaper; larger ones follow instructions better.")
@@ -1461,6 +1562,8 @@ render_comparison()
 if "answer" in st.session_state:
     answer = st.session_state["answer"]
     state = st.session_state["state"]
+    if st.session_state.pop("trip_saved", False):
+        st.toast("Trip saved", icon="💾")
  
     if "refine_error" in st.session_state:
         st.error(st.session_state.pop("refine_error"))
@@ -1508,7 +1611,18 @@ if "answer" in st.session_state:
         )
     except json.JSONDecodeError:
         st.warning("Itinerary is not valid JSON, so it can't be exported")
- 
+
+    if current_user():
+        if st.button("💾 Save trip to my account"):
+            if save_trip(answer, state):
+                log_event("save_trip", destination=state.get("destination"))
+                st.session_state["trip_saved"] = True
+                st.rerun()
+            else:
+                st.error("Couldn't save the trip. Check the database connection.")
+    elif auth_configured():
+        st.caption("Log in (sidebar) to save this trip to your account.")
+
     render_refine_panel(answer, state, agent_settings)
     render_feedback_stats(city_key(state.get("city")))
 render_analytics()

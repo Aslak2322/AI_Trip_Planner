@@ -8,3 +8,4 @@ pydeck
 fpdf2
 sqlalchemy
 psycopg2-binary
+Authlib
