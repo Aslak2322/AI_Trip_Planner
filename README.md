@@ -22,8 +22,15 @@ https://github.com/user-attachments/assets/bd804891-e05a-43fe-9c7b-761ccfa66eef
 - **Feedback loop:** 👍/👎 per place. Votes are stored per city and boost (+0.25) or penalise (−0.35) places in future searches.
 - **Execution trace:** every model call and tool call with timings and token usage.
 - **Fast Mode:** one place search, no guide lookups, at most 3 steps.
-- **Per-session persistence:** each visitor gets their own saved trip (via a session ID in the URL), which survives page refreshes.
-- **JSON export** of the itinerary, places and sources.
+- **Weather forecast:** for trips starting within about 16 days, the daily forecast from Open-Meteo is shown per day and given to the agent, which prefers indoor activities on rainy days.
+- **Budget tracking:** set a budget per person; the agent estimates the cost of every block, and the app shows totals per day, the remaining budget and a warning when the plan goes over.
+- **Compare trip styles:** plan three variants side by side (classic highlights, local favourites, a mix) with verified places, cost and planning time, then pick one to continue with.
+- **Destination images:** a photo from the destination's Wikivoyage page (credited to Wikimedia Commons), plus an optional AI-generated illustration that is clearly labelled and capped at 3 per session.
+- **Google login and saved trips:** log in with Google to save trips to your account and open or delete them later, on any device. The app works fully without logging in.
+- **Database and usage analytics:** searches, actions and feedback are stored in Postgres (Supabase). A built-in analytics view shows trips planned, success rate, average planning time, top destinations and the most used features.
+- **Search history:** your recent searches in the sidebar, per account when logged in, otherwise per session.
+- **Per-session persistence:** the current trip survives page refreshes (via a session ID in the URL).
+- **Export** to PDF (day by day, with weather, costs and source links) or JSON (itinerary, places and sources).
 
 ## Screenshots
 
@@ -49,18 +56,21 @@ Normal mode lets the agent also call `retrieve_guides` for Wikivoyage tips, addi
 flowchart LR
     U[User input] --> V[validate_inputs]
     V -->|geocode check| N[(Nominatim)]
+    V --> M[(Open-Meteo<br/>forecast)]
+    M --> A
     V --> A[run_agent]
     A -->|tool call| S[search_pois]
     S --> N
     S --> P[(Photon)]
     P -. fallback .-> O[(Overpass)]
-    S --> F[(feedback.jsonl<br/>boosts)]
+    S --> F[(Supabase<br/>feedback boosts)]
     A -->|tool call| R[retrieve_guides]
     R --> W[(Wikivoyage)] --> T[TF-IDF index]
     A --> C[check_plan]
     C --> UI[Itinerary · Map · Trace]
     UI -->|👍/👎| F
     UI -->|refine| A
+    UI -->|save trip / log events| D[(Supabase<br/>trips · searches · events)]
 ```
 
 1. **Input validation:** the destination is geocoded before the agent starts, so typos fail fast and cost nothing.
@@ -70,7 +80,7 @@ flowchart LR
 
 ## Setup
 
-**Requirements:** Python 3.10+ and an OpenAI API key.
+**Requirements:** Python 3.10+ and an OpenAI API key. The database and Google login are optional: without them the app still works, but nothing is saved between restarts and the login button is hidden.
 
 ```bash
 git clone https://github.com/Aslak2322/AI_Trip_Planner.git
@@ -85,7 +95,22 @@ USER_AGENT="trip-planner-capstone/1.0 (your-email@example.com)"
 ```
 `USER_AGENT` identifies the app to the OpenStreetMap services, as their usage policies require.
 
-Run the app:
+**Optional: database and login.** Create `.streamlit/secrets.toml` (it is in `.gitignore`, never commit it):
+```toml
+[connections.db]
+url = "postgresql+psycopg2://postgres.<project-ref>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres"
+
+[auth]
+redirect_uri = "http://localhost:8501/oauth2callback"
+cookie_secret = "<output of: python -c 'import secrets; print(secrets.token_hex(32))'>"
+client_id = "<id>.apps.googleusercontent.com"
+client_secret = "<secret>"
+server_metadata_url = "https://accounts.google.com/.well-known/openid-configuration"
+```
+- **Database:** create a free [Supabase](https://supabase.com) project, run [`docs/schema.sql`](docs/schema.sql) in the SQL Editor, and copy the **Session pooler** connection string (the direct connection is IPv6-only, which Streamlit Cloud can't reach).
+- **Login:** in Google Cloud, create an OAuth client (*Web application*) under **Google Auth Platform → Clients**, and add `http://localhost:8501/oauth2callback` and your deployed URL + `/oauth2callback` as authorized redirect URIs.
+
+Run the app (from the project folder, so `.streamlit/` is found):
 ```bash
 streamlit run app.py
 ```
@@ -93,11 +118,22 @@ streamlit run app.py
 ### Deploying to Streamlit Community Cloud
 
 1. Create an app from this repo (main file: `app.py`).
-2. Under **Settings → Secrets**, add the same two values in TOML format:
+2. Under **Settings → Secrets**, add the values in TOML format. Plain keys first, then the sections:
    ```toml
    OPENAI_API_KEY = "sk-..."
    USER_AGENT = "trip-planner-capstone/1.0 (your-email@example.com)"
+
+   [connections.db]
+   url = "postgresql+psycopg2://..."
+
+   [auth]
+   redirect_uri = "https://<your-app>.streamlit.app/oauth2callback"
+   cookie_secret = "..."
+   client_id = "..."
+   client_secret = "..."
+   server_metadata_url = "https://accounts.google.com/.well-known/openid-configuration"
    ```
+   The `[auth]` section is the same as locally, except `redirect_uri`.
 3. Use a dedicated API key with a **monthly hard spend limit**, since every visitor's requests use it.
 
 ## Configuration
@@ -120,7 +156,11 @@ Set in the sidebar:
 | Nominatim (geocoding) | No, but an identifying `User-Agent` is required | Max 1 request per second, no heavy use | Results cached; the destination is geocoded once and reused |
 | Photon (places, primary) | No | Public fair-use API | Results cached for 24 h; on failure the app falls back to Overpass |
 | Overpass (places, fallback) | No | Shared public servers, often at capacity; rejects requests without an identifying `User-Agent` (406) | 3 mirror servers tried in turn, short timeouts, `Retry-After` respected on 429 |
-| Wikivoyage | No | MediaWiki API etiquette | Index cached per destination; failures are not cached |
+| Wikivoyage | No | MediaWiki API etiquette | Index and destination photos cached; failures are not cached |
+| Open-Meteo (weather) | No | Free for non-commercial use; forecasts up to 16 days | Cached for 1 h; trips further ahead simply get no forecast |
+| OpenAI Images | Same key | Billed per image | Only on button click, max 3 per session, each destination generated once and reused |
+| Supabase (Postgres) | Connection string | Free tier: 500 MB | All database calls are wrapped: if the database is unreachable, the app keeps working and falls back to local files |
+| Google login | OAuth client ID + secret | Testing mode: up to 100 test users | Login is optional; without `[auth]` the login button is hidden |
 
 ## Error handling
 
@@ -143,14 +183,26 @@ Set in the sidebar:
 - Switching to Photon as the primary place source cut a typical place search from about 45–50 s (waiting on overloaded Overpass servers) to about 2 s.
 - Fast Mode removes RAG and enforces a one-call tool limit in code, not just in the prompt.
 
-## Data files
+## Data storage
 
-Created automatically in `data/` (ignored by git):
+**Database (Supabase Postgres, schema in [`docs/schema.sql`](docs/schema.sql)).** Row-level security is enabled on every table, so Supabase's public API can't read them; the app connects as the database owner.
+
+| Table | Contents | Used for |
+|---|---|---|
+| `searches` | One row per planning run: destination, days, pace, interests, model, Fast Mode, success, duration | Search history and analytics |
+| `events` | One row per action (`refine`, `pdf_download`, `save_trip`, `ai_image`, …) with JSON details | Usage analytics |
+| `feedback` | 👍/👎 per place and city | Feedback boosts in future searches |
+| `trips` | Saved trips per Google account (itinerary + full state as JSON) | My trips |
+
+**Local files in `data/`** (ignored by git):
 
 | File | Contents |
 |---|---|
 | `state_<session-id>.json` | One per visitor: the current itinerary, its state, refinement history and the last change |
-| `feedback.jsonl` | One vote per line: timestamp, city, `poi_id`, name, vote. Shared by all visitors |
+| `feedback.jsonl` | Fallback for votes when no database is configured |
+| `images/` | Generated AI illustrations, one per destination |
+
+See [PRIVACY.md](PRIVACY.md) for what is stored about users.
 
 ## Project structure
 
@@ -162,16 +214,23 @@ Created automatically in `data/` (ignored by git):
 | Feedback | `on_poi_feedback`, `latest_votes`, `compute_boosts`, `render_feedback_stats` |
 | UI | `render_itinerary`, `render_map`, `render_trace`, `validate_inputs` |
 | Persistence | `session_state_file`, `save_state`, `load_state` |
+| Weather, budget, images | `get_forecast`, `render_budget`, `destination_photo`, `generate_destination_image`, `render_destination_header` |
+| Comparison and export | `render_comparison`, `build_pdf`, `pdf_safe` |
+| Database and analytics | `get_db`, `db_execute`, `db_query`, `log_event`, `log_search`, `render_search_history`, `render_analytics` |
+| Login and saved trips | `auth_configured`, `current_user`, `save_trip`, `list_trips`, `load_trip`, `delete_trip`, `render_my_trips` |
 
 ## Limitations
 
 - Place data depends on OpenStreetMap coverage: small towns may have few or no results.
 - Photon is a text search, so it can miss some places that a full Overpass query would return, and it does not provide website links.
 - Wikivoyage guides only exist for some destinations, and only in English here.
-- On Streamlit Community Cloud, `data/` is not permanent: saved trips and feedback are lost when the app restarts or sleeps.
-- Opening hours, prices and travel times between stops aren't considered.
+- On Streamlit Community Cloud, `data/` is not permanent: the *current* trip (per session) and generated images are lost when the app restarts. Saved trips, feedback and analytics live in the database and are kept.
+- Costs are AI estimates, not live prices. Opening hours and travel times between stops aren't considered.
+- Weather forecasts only cover about the next 16 days.
+- While the Google app is in Testing mode, only added test users can log in.
 
 ## Data sources
 
 - [OpenStreetMap](https://www.openstreetmap.org/copyright) via Photon, Nominatim and Overpass. © OpenStreetMap contributors, ODbL.
-- [Wikivoyage](https://en.wikivoyage.org/), CC BY-SA.
+- [Wikivoyage](https://en.wikivoyage.org/), CC BY-SA. Destination photos via [Wikimedia Commons](https://commons.wikimedia.org/).
+- Weather by [Open-Meteo](https://open-meteo.com/), CC BY 4.0.
